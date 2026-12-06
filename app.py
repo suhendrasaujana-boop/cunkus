@@ -168,6 +168,27 @@ def fix_ticker(ticker: str) -> str:
         return ticker
     return ticker + '.JK'
 
+def upsert_portfolio_position(ticker: str, entry_date: str, entry_price: float, shares: int, buy_fee: float = 0.0015):
+    """Menambah posisi baru atau menggabungkan (Average Price) jika saham sudah ada, termasuk fee beli 0.15%."""
+    net_entry_price = float(entry_price) * (1.0 + buy_fee)
+    for item in st.session_state.portfolio:
+        if item['ticker'] == ticker:
+            old_shares = int(item['shares'])
+            old_cost = float(item['entry_price']) * old_shares
+            new_cost = net_entry_price * int(shares)
+            total_shares = old_shares + int(shares)
+            item['entry_price'] = round((old_cost + new_cost) / total_shares, 2)
+            item['shares'] = total_shares
+            item['entry_date'] = entry_date
+            return "averaged"
+    st.session_state.portfolio.append({
+        'ticker': ticker,
+        'entry_date': entry_date,
+        'entry_price': round(net_entry_price, 2),
+        'shares': int(shares)
+    })
+    return "added"
+
 # ========== FRAKSI HARGA BEI ==========
 def round_idx_tick(price: float, ticker: str = "", mode: str = "nearest") -> float:
     if price is None or pd.isna(price) or price <= 0:
@@ -1532,17 +1553,19 @@ with tab0:
                 f"**Maksimal Risiko Jika Kena SL:** Rp {rec_lots * 100 * risk_per_share_0:,.0f}"
             )
             
-            # FEATURE 1: SAVE TO PORTFOLIO BUTTON
+            # FEATURE 1: SAVE TO PORTFOLIO BUTTON (DIUPDATE DENGAN UPSERT)
             if rec_lots > 0:
                 if st.button("📥 Catat ke Portfolio (1 Klik)", use_container_width=True, type="primary", key="btn_save_port_tab0"):
-                    st.session_state.portfolio.append({
-                        'ticker': ticker,
-                        'entry_date': date.today().strftime('%Y-%m-%d'),
-                        'entry_price': float(entry_0),
-                        'shares': int(rec_lots * 100)
-                    })
-                    st.toast(f"✅ {ticker} {rec_lots} Lot berhasil dicatat di Portfolio!", icon="💼")
-                    # Tidak pakai st.rerun() agar tidak kembali ke Tab 0, biarkan state sinkron
+                    status_upsert = upsert_portfolio_position(
+                        ticker=ticker,
+                        entry_date=date.today().strftime('%Y-%m-%d'),
+                        entry_price=float(entry_0),
+                        shares=int(rec_lots * 100)
+                    )
+                    if status_upsert == "averaged":
+                        st.toast(f"🔄 {ticker} +{rec_lots} Lot digabung (Average Price + Fee 0.15%)!", icon="💼")
+                    else:
+                        st.toast(f"✅ {ticker} {rec_lots} Lot dicatat ke Portfolio (+Fee 0.15%)!", icon="💼")
         else:
             st.warning("Jarak Entry dan Stop Loss terlalu rapat untuk menghitung lot.")
 
@@ -1910,7 +1933,12 @@ with tab3:
                 value="BBCA, BBRI, BMRI, BBNI, AMMN, BREN, ADRO, ANTM",
                 help="Ketik kode tanpa .JK (otomatis ditambah). Contoh: BBCA, BBRI, TLKM"
             )
-            scan_tickers = [fix_ticker(t) for t in custom_input.split(",") if t.strip()]
+            
+            # PEMBATAS 15 SAHAM
+            raw_custom = [fix_ticker(t) for t in custom_input.split(",") if t.strip()]
+            if len(raw_custom) > 15:
+                st.warning("⚠️ Maksimal 15 saham per scan agar hemat RAM & tidak diblokir Yahoo Finance.")
+            scan_tickers = raw_custom[:15]
         else:
             scan_tickers = WATCHLIST_PRESETS[selected_preset]
             st.text_input(
@@ -1950,13 +1978,17 @@ with tab4:
             lots_entry = st.number_input("Jumlah Lot (1 Lot = 100 lbr)", min_value=1, step=1)
         if st.button("Simpan Posisi"):
             if ticker_entry and entry_price > 0 and lots_entry > 0:
-                st.session_state.portfolio.append({
-                    'ticker': fix_ticker(ticker_entry),
-                    'entry_date': entry_date.strftime('%Y-%m-%d'),
-                    'entry_price': entry_price,
-                    'shares': int(lots_entry * 100)
-                })
-                st.success(f"Posisi {lots_entry} Lot ({lots_entry * 100:,} lembar) ditambahkan!")
+                clean_t = fix_ticker(ticker_entry)
+                status_up = upsert_portfolio_position(
+                    ticker=clean_t,
+                    entry_date=entry_date.strftime('%Y-%m-%d'),
+                    entry_price=float(entry_price),
+                    shares=int(lots_entry * 100)
+                )
+                if status_up == "averaged":
+                    st.success(f"Posisi {clean_t} digabung (Average Price termasuk fee beli 0.15%)!")
+                else:
+                    st.success(f"Posisi {clean_t} {lots_entry} Lot ditambahkan (termasuk fee beli 0.15%)!")
                 st.rerun()
             else:
                 st.error("Isi semua field dengan benar.")
@@ -1965,16 +1997,19 @@ with tab4:
         portfolio_df = pd.DataFrame(st.session_state.portfolio)
         unique_tickers = portfolio_df['ticker'].unique().tolist()
         current_prices = get_portfolio_current_prices(unique_tickers)
+        portfolio_df['Lot'] = (portfolio_df['shares'] // 100).astype(int)
         portfolio_df['current_price'] = portfolio_df['ticker'].map(current_prices)
-        portfolio_df['unrealized_pnl'] = (portfolio_df['current_price'] - portfolio_df['entry_price']) * portfolio_df['shares']
+        # P&L bersih setelah dikurangi estimasi fee jual 0.25%
+        net_sell_price = portfolio_df['current_price'] * (1.0 - 0.0025)
+        portfolio_df['unrealized_pnl'] = (net_sell_price - portfolio_df['entry_price']) * portfolio_df['shares']
         portfolio_df['pnl_pct'] = np.where(
             portfolio_df['entry_price'] > 0,
-            ((portfolio_df['current_price'] - portfolio_df['entry_price']) / portfolio_df['entry_price']) * 100,
+            ((net_sell_price - portfolio_df['entry_price']) / portfolio_df['entry_price']) * 100,
             0
         )
-        st.dataframe(portfolio_df, use_container_width=True)
+        st.dataframe(portfolio_df[['ticker', 'entry_date', 'Lot', 'shares', 'entry_price', 'current_price', 'unrealized_pnl', 'pnl_pct']], use_container_width=True)
         total_pnl = portfolio_df['unrealized_pnl'].sum()
-        st.metric("Total Unrealized P&L", f"{total_pnl:,.2f}", delta=f"{total_pnl:+,.2f}")
+        st.metric("Total Unrealized P&L (Net Fee BEI)", f"Rp {total_pnl:,.2f}", delta=f"{total_pnl:+,.2f}")
 
         col_hapus, col_exp, _ = st.columns([1, 1, 1])
         with col_hapus:
