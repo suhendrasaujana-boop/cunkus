@@ -173,13 +173,8 @@ def fix_ticker(ticker: str) -> str:
 
 # ========== FRAKSI HARGA BEI (round_idx_tick) ==========
 def round_idx_tick(price: float, ticker: str = "", mode: str = "nearest") -> float:
-    """
-    Membulatkan harga sesuai fraksi harga resmi BEI (khusus saham .JK).
-    mode: 'nearest' (terdekat), 'floor' (bulat ke bawah untuk Stop Loss), 'ceil' (bulat ke atas).
-    """
     if price is None or pd.isna(price) or price <= 0:
         return 0.0
-    # Hanya terapkan fraksi BEI untuk saham Indonesia (.JK), abaikan indeks (^JKSE) atau saham luar
     if ticker and not ticker.upper().endswith(".JK"):
         return round(float(price), 2)
 
@@ -199,6 +194,94 @@ def round_idx_tick(price: float, ticker: str = "", mode: str = "nearest") -> flo
     elif mode == "ceil":
         return float(np.ceil(price / tick) * tick)
     return float(round(price / tick) * tick)
+
+# ========== FUNDAMENTAL SUMMARY (FIX: normalisasi DivYield & ROE) ==========
+@st.cache_data(ttl=3600, show_spinner=False)
+def get_fundamental_summary(ticker: str) -> Dict[str, Any]:
+    """
+    Ambil ringkasan fundamental dengan cache 1 jam.
+    FIX: DivYield & ROE di-normalisasi ke persen dengan heuristik
+    (Yahoo kadang return 0.05 = 5%, kadang 5.0 = 5%).
+    """
+    if not ticker or ticker.startswith("^"):
+        return {}
+    try:
+        info = yf.Ticker(ticker).info
+        if not isinstance(info, dict) or len(info) == 0:
+            return {}
+
+        per = info.get("trailingPE")
+        pbv = info.get("priceToBook")
+        mcap = info.get("marketCap")
+        div_yield = info.get("dividendYield")
+        roe = info.get("returnOnEquity")
+
+        # Normalisasi Dividend Yield ke persen
+        # Kasus: 0.05 (5%), 5.0 (5%), atau None
+        if div_yield is not None:
+            try:
+                dy = float(div_yield)
+                div_yield_pct = dy * 100 if abs(dy) <= 1.0 else dy
+            except (TypeError, ValueError):
+                div_yield_pct = None
+        else:
+            div_yield_pct = None
+
+        # Normalisasi ROE ke persen
+        # Yahoo hampir selalu return desimal (0.15 = 15%), tapi kadang sudah persen (15.0)
+        if roe is not None:
+            try:
+                r = float(roe)
+                roe_pct = r * 100 if abs(r) <= 1.0 else r
+            except (TypeError, ValueError):
+                roe_pct = None
+        else:
+            roe_pct = None
+
+        return {
+            "PER": float(per) if per is not None else None,
+            "PBV": float(pbv) if pbv is not None else None,
+            "MarketCap": float(mcap) if mcap is not None else None,
+            "DivYield": div_yield_pct,
+            "ROE": roe_pct,
+        }
+    except Exception:
+        return {}
+
+# ========== FUNDAMENTAL ADJUSTMENT (FIX: guard ROE None) ==========
+def evaluate_fundamental_adjustment(fund: Dict[str, Any]) -> Tuple[float, str]:
+    """
+    Filter penalti/bonus ringan berbasis fundamental. Tidak pernah crash.
+    FIX: PBV > 8 hanya penalti jika ROE tersedia dan rendah.
+         Jika ROE tidak tersedia → netral (tidak penalti sepihak).
+         Jika ROE tinggi → netral (valuasi tinggi wajar untuk growth stock).
+    """
+    if not fund:
+        return 0.0, "ℹ️ Data fundamental tidak tersedia (menggunakan 100% teknikal & ML)."
+
+    per = fund.get("PER")
+    pbv = fund.get("PBV")
+    roe = fund.get("ROE")
+
+    # 1. Perusahaan rugi (PER ≤ 0) → penalti
+    if per is not None and per <= 0:
+        return -10.0, "⚠️ Fundamental Lemah: Perusahaan tercatat rugi (PER negatif), skor dikurangi 10%."
+
+    # 2. Valuasi mahal (PBV > 8) — hanya penalti jika ROE tersedia & rendah
+    if pbv is not None and pbv > 8.0:
+        if roe is None:
+            return 0.0, f"ℹ️ PBV tinggi ({pbv:.2f}x) tetapi data ROE tidak tersedia — tidak ada penalti."
+        if roe < 5.0:
+            return -5.0, f"⚠️ Valuasi Mahal: PBV {pbv:.2f}x tinggi dengan ROE {roe:.2f}% rendah, skor dikurangi 5%."
+        # PBV tinggi + ROE sehat → wajar untuk growth stock, netral
+        return 0.0, f"✅ Valuasi tinggi (PBV {pbv:.2f}x) tapi ROE {roe:.2f}% sehat — dianggap wajar (growth)."
+
+    # 3. Sehat & murah (PER ≤ 15 & PBV ≤ 2) → bonus
+    if per is not None and 0 < per <= 15.0 and pbv is not None and 0 < pbv <= 2.0:
+        return 5.0, "✅ Fundamental Sehat & Murah (PER ≤ 15, PBV ≤ 2), skor ditambah 5%."
+
+    # 4. Netral
+    return 0.0, "✅ Fundamental Netral / Wajar."
 
 # ========== BREAKOUT CONFIRMATION ==========
 def is_confirmed_breakout(df: pd.DataFrame,
@@ -317,7 +400,7 @@ def _period_for_timeframe(timeframe: str) -> str:
         return "2y"
     if timeframe == "1wk":
         return "2y"
-    return DATA_PERIOD  # "1d" → 6mo Cloud / 2y local
+    return DATA_PERIOD
 
 @st.cache_data(ttl=CACHE_TTL, max_entries=20)
 def load_data(ticker: str, timeframe: str) -> pd.DataFrame:
@@ -376,7 +459,7 @@ def scan_market_fast(tickers: List[str]) -> pd.DataFrame:
         st.error(f"Scanner error: {e}")
         return pd.DataFrame()
 
-# ========== INDIKATOR (fillna(0) hanya kolom indikator) ==========
+# ========== INDIKATOR ==========
 def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
     if df.empty:
         return df
@@ -488,7 +571,7 @@ def calculate_ai_score(df: pd.DataFrame, volume: pd.Series) -> int:
     raw = calculate_rule_score_raw(df, volume)
     return int(round(raw * 5))
 
-# ========== MOMENTUM REWARD (sigmoid) ==========
+# ========== MOMENTUM REWARD ==========
 def momentum_reward_score(df: pd.DataFrame, lookback: int = 20) -> float:
     if df.empty or len(df) < lookback:
         return 0.5
@@ -502,7 +585,7 @@ def momentum_reward_score(df: pd.DataFrame, lookback: int = 20) -> float:
     magnitude_norm = float(1.0 / (1.0 + np.exp(-magnitude)))
     return float(0.5 * freq + 0.5 * magnitude_norm)
 
-# ========== MACHINE LEARNING: FEATURE ENGINEERING TERSTANDAR ==========
+# ========== ML: FEATURE ENGINEERING TERSTANDAR ==========
 def extract_standardized_features(df: pd.DataFrame, volume: pd.Series) -> pd.DataFrame:
     if df is None or df.empty:
         return pd.DataFrame()
@@ -663,7 +746,7 @@ def get_global_ml_probability(ticker_df: pd.DataFrame, volume: pd.Series, global
     except Exception:
         return 0.5
 
-# ========== SMART MONEY SCORE ==========
+# ========== SMART MONEY ==========
 def calculate_smart_money_score_normalized(df):
     if df is None or df.empty or len(df) < 20:
         return 0.5
@@ -1229,6 +1312,23 @@ col2.metric("Hari Ini - Tertinggi", f"{last_high:.2f}")
 col3.metric("Hari Ini - Terendah", f"{last_low:.2f}")
 col4.metric("ATR (14)", atr_display_str, help=atr_help_text)
 
+# ===== FUNDAMENTAL SUMMARY DI HEADER =====
+fund_summary = get_fundamental_summary(ticker)
+if fund_summary:
+    def _fmt_metric(val, suffix="x", is_pct=False):
+        if val is None or (isinstance(val, float) and pd.isna(val)):
+            return "N/A"
+        return f"{val:.2f}{suffix}" if not is_pct else f"{val:.2f}%"
+
+    per_txt = _fmt_metric(fund_summary.get("PER"), "x")
+    pbv_txt = _fmt_metric(fund_summary.get("PBV"), "x")
+    mcap_val = fund_summary.get("MarketCap")
+    mcap_t = f"Rp {mcap_val/1e12:.2f} T" if (mcap_val is not None and not pd.isna(mcap_val)) else "N/A"
+    div_txt = _fmt_metric(fund_summary.get("DivYield"), "%", is_pct=True)
+    st.caption(f"🏢 **Fundamental:** PER: `{per_txt}` | PBV: `{pbv_txt}` | Market Cap: `{mcap_t}` | Div. Yield: `{div_txt}`")
+else:
+    st.caption("🏢 **Fundamental:** `N/A` (indeks atau data Yahoo tidak tersedia)")
+
 ad_val = safe_last(data['AD'])
 cmf_val = safe_last(data['CMF'])
 ad_status = "Akumulasi" if ad_val > 0 else "Distribusi" if ad_val < 0 else "Netral"
@@ -1299,7 +1399,12 @@ with tab2:
     final_score, breakdown = ensemble_ai_score(data, volume, ticker)
     signals = get_all_signals(data, volume, ticker)
 
-    st.header("🎯 PRIMARY DECISION (Ensemble)")
+    # ===== FUNDAMENTAL ADJUSTMENT =====
+    fund_adj, fund_msg = evaluate_fundamental_adjustment(get_fundamental_summary(ticker))
+    final_score_raw = final_score
+    final_score = float(np.clip(final_score + fund_adj, 0, 100))
+
+    st.header("🎯 PRIMARY DECISION (Ensemble + Fundamental)")
     st.metric("Final AI Score", f"{final_score:.1f}%")
     if final_score >= 75:
         st.success("🚀 STRONG BUY SIGNAL")
@@ -1310,6 +1415,9 @@ with tab2:
     else:
         st.error("🔻 SELL / AVOID")
     st.caption("Ensemble: Rule (25%) + ML (25%) + Smart Money (20%) + Macro (20%) + Momentum Reward (10%)")
+    if fund_adj != 0:
+        st.caption(f"📊 **Ensemble Score:** {final_score_raw:.1f}% → **Setelah Penyesuaian Fundamental:** {final_score:.1f}% ({fund_adj:+.1f})")
+    st.caption(fund_msg)
 
     st.subheader("🧩 Ensemble Breakdown")
     col1, col2, col3, col4, col5 = st.columns(5)
@@ -1318,6 +1426,7 @@ with tab2:
     col3.metric("Smart Money", f"{breakdown['smart']:.1f}%")
     col4.metric("Macro", signals['macro_status'], delta=f"{breakdown['macro']:.1f}%")
     col5.metric("Momentum Reward", f"{breakdown['reward']:.1f}%")
+    st.caption(f"Fundamental Adjustment: **{fund_adj:+.1f}%** (tidak termasuk breakdown di atas)")
 
     with st.expander("Lihat Detail Komponen"):
         st.write("**Rule Engine:** Trend (Close>SMA20, SMA20>SMA50, MACD>Signal) + bonus RSI oversold + konfirmasi volume. RSI<30 & harga<SMA20 → di-blacklist (falling knife).")
@@ -1325,6 +1434,7 @@ with tab2:
         st.write("**Smart Money:** CMF, AD trend, volume spike, harga vs SMA20.")
         st.write("**Macro:** IHSG trend, USD/IDR, Nasdaq.")
         st.write("**Momentum Reward:** Frekuensi hari naik + magnitude (Sharpe-like, sigmoid) dalam 20 hari terakhir.")
+        st.write("**Fundamental Adjustment:** PER ≤ 0 → -10% (rugi), PBV > 8 & ROE tersedia & ROE < 5% → -5% (mahal), PER ≤ 15 & PBV ≤ 2 → +5% (murah sehat). Jika ROE tidak tersedia → tidak penalti. Cache 1 jam.")
 
     st.divider()
     st.subheader("🎯 Risk Meter")
@@ -1418,14 +1528,12 @@ with tab2:
         price = safe_last(data['Close'])
         support = safe_last(data['support'], price * 0.95)
         resistance = safe_last(data['resistance'], price * 1.05)
-        # FIX FRAKSI BEI: Entry dibulatkan ke tick terdekat
         entry = round_idx_tick((support + price) / 2, ticker, mode="nearest")
 
         atr_val = atr_display
         if atr_val > 0:
             sl_atr = entry - ATR_STOP_MULT * atr_val
             if 0 < sl_atr < entry:
-                # FIX FRAKSI BEI: Stop Loss dibulatkan ke bawah
                 stoploss = round_idx_tick(sl_atr, ticker, mode="floor")
                 sl_method = f"ATR-based (Entry − {ATR_STOP_MULT:.0f}×ATR)"
             else:
@@ -1435,7 +1543,6 @@ with tab2:
             stoploss = round_idx_tick(support * 0.97, ticker, mode="floor")
             sl_method = "Fallback support-based (ATR tidak tersedia)"
 
-        # FIX FRAKSI BEI: Target 1 dibulatkan ke bawah
         target1 = round_idx_tick(resistance, ticker, mode="floor")
         risk_amount = entry - stoploss
         reward = target1 - entry
@@ -1555,7 +1662,7 @@ with tab2:
         else:
             st.error("🔻 AVOID")
 
-# ========== TAB 3: SCANNER (FLEXIBLE: PRESET + CUSTOM) ==========
+# ========== TAB 3: SCANNER ==========
 with tab3:
     st.subheader("🔥 SUPER FAST MARKET SCANNER")
 
@@ -1616,7 +1723,7 @@ with tab3:
             else:
                 st.warning("Tidak ada data yang berhasil ditarik. Coba ulangi beberapa saat lagi.")
 
-# ========== TAB 4: PORTFOLIO (dengan CSV Export/Import) ==========
+# ========== TAB 4: PORTFOLIO ==========
 with tab4:
     st.subheader("📁 Portfolio Tracker")
     with st.expander("➕ Tambah Posisi Baru"):
@@ -1691,7 +1798,6 @@ with tab4:
     st.divider()
     st.subheader("📐 Position Sizing Calculator")
     atr_for_sl = atr_display
-    # FIX FRAKSI BEI: default SL dibulatkan ke bawah (konsisten dengan Tab 2)
     if atr_for_sl > 0 and last_close > ATR_STOP_MULT * atr_for_sl:
         atr_sl_default = round_idx_tick(last_close - ATR_STOP_MULT * atr_for_sl, ticker, mode="floor")
     else:
@@ -1913,10 +2019,11 @@ with tab6:
         **ATR-based Stop Loss**: SL = Entry − 2×ATR (menyesuaikan volatilitas saham).  
         **Confirmed Breakout**: Harga close > resistance + max(0.5% × resistance, 0.5×ATR). Menghindari fake breakout.  
         **Fraksi Harga BEI**: Rp 1 (<200), Rp 2 (200-500), Rp 5 (500-2000), Rp 10 (2000-5000), Rp 25 (≥5000). Entry → terdekat, SL & Target → floor.  
+        **Fundamental Adjustment**: PER ≤ 0 → -10% (rugi). PBV > 8 & ROE tersedia & ROE < 5% → -5% (mahal). PBV > 8 & ROE sehat → netral (growth wajar). PBV > 8 & ROE tidak ada → netral (tidak penalti). PER ≤ 15 & PBV ≤ 2 → +5% (murah sehat). Data dari Yahoo .info, cache 1 jam.  
         **Max Drawdown (MDD)**: Penurunan terbesar dari puncak ekuitas. Semakin kecil, semakin baik.  
         **Profit Factor**: Total profit / total loss. >1 = profitable.  
         **Win Rate**: Persentase transaksi profit.  
-        **Ensemble AI Score**: Gabungan Rule (25%), ML (25%), Smart Money (20%), Macro (20%), Momentum Reward (10%)  
+        **Ensemble AI Score**: Gabungan Rule (25%), ML (25%), Smart Money (20%), Macro (20%), Momentum Reward (10%) + Penyesuaian Fundamental (±5/10)  
         **Rule Engine**: Trend-following (Close>SMA20, SMA20>SMA50, MACD>Signal) + bonus RSI<40 + konfirmasi volume. RSI<30 & harga<SMA20 → blacklist falling knife  
         **ML Model**: RandomForest dengan fitur TERSTANDAR (rasio: dist_SMA20, dist_SMA50, MACD_diff, vol_ratio, return_5d, volatility) — menghilangkan bias nominal harga lintas saham  
         **Smart Money**: Deteksi akumulasi/distribusi institusi  
