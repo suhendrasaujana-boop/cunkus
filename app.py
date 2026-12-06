@@ -193,7 +193,6 @@ def round_idx_tick(price: float, ticker: str = "", mode: str = "nearest") -> flo
 # ========== FUNDAMENTAL SUMMARY ==========
 @st.cache_data(ttl=3600, show_spinner=False)
 def get_fundamental_summary(ticker: str) -> Dict[str, Any]:
-    """Ambil ringkasan fundamental (cache 1 jam). DivYield & ROE dinormalisasi ke persen."""
     if not ticker or ticker.startswith("^"):
         return {}
     try:
@@ -236,7 +235,6 @@ def get_fundamental_summary(ticker: str) -> Dict[str, Any]:
 
 # ========== FUNDAMENTAL ADJUSTMENT ==========
 def evaluate_fundamental_adjustment(fund: Dict[str, Any]) -> Tuple[float, str]:
-    """Filter penalti/bonus ringan berbasis fundamental. Tidak pernah crash."""
     if not fund:
         return 0.0, "ℹ️ Data fundamental tidak tersedia (menggunakan 100% teknikal & ML)."
 
@@ -370,14 +368,12 @@ def get_ticker_sector(ticker: str) -> Optional[str]:
             return sector
     return None
 
-# ========== AI MODERN: ADX REGIME + XAI + DYNAMIC SIZING (BARU) ==========
+# ========== AI MODERN: ADX REGIME + XAI + DYNAMIC SIZING ==========
 @st.cache_data(ttl=3600, show_spinner=False)
 def get_cached_fundamental(ticker: str) -> Dict[str, Any]:
-    """Alias backward-compat ke get_fundamental_summary (UPPERCASE keys + normalisasi)."""
     return get_fundamental_summary(ticker)
 
 def detect_market_regime(df: pd.DataFrame) -> Dict[str, Any]:
-    """Deteksi rezim pasar (trending/sideways) via ADX(14)."""
     if df is None or len(df) < 20:
         return {"regime": "Unknown", "adx": 0.0, "adj": 0.0,
                 "desc": "ℹ️ Data belum cukup untuk hitung ADX."}
@@ -407,7 +403,6 @@ def detect_market_regime(df: pd.DataFrame) -> Dict[str, Any]:
 
 def generate_xai_explanation(breakdown: Dict[str, float], macro_status: str,
                               fund_adj: float = 0.0, regime_adj: float = 0.0) -> List[str]:
-    """Hasilkan alasan naratif di balik skor akhir (Explainable AI)."""
     comp_map = {
         "Rule Engine": breakdown.get("rule", 50.0),
         "ML Model": breakdown.get("ml", 50.0),
@@ -446,7 +441,6 @@ def generate_xai_explanation(breakdown: Dict[str, float], macro_status: str,
 
 def get_dynamic_risk_pct(final_score: float, macro_status: str,
                           max_risk: float = 2.0) -> Tuple[float, str]:
-    """Rekomendasi ukuran risiko per trade berbasis skor akhir & kondisi makro."""
     is_risk_on = "ON" in str(macro_status).upper()
     if final_score >= 80 and is_risk_on:
         return max_risk, f"Porsi Penuh ({max_risk:.1f}% risiko modal — keyakinan tinggi & Risk ON)"
@@ -1260,6 +1254,11 @@ with st.sidebar:
         st.session_state.last_resistance = None
         st.session_state.last_breakout_notify_time = None
         st.session_state.last_volume_notify_time = None
+        # PATCH 1: Reset cache rekomendasi AI agar ikut ticker baru
+        st.session_state.pop('risk_pct_input_widget', None)
+        st.session_state.pop('_ai_risk_pct', None)
+        st.session_state.pop('_ai_risk_note', None)
+        st.session_state.pop('_ai_final_score', None)
 
     timeframe = st.selectbox("Timeframe", list(TIMEFRAMES.keys()))
     st.markdown("### ⚙️ Pengaturan Alert")
@@ -1454,7 +1453,6 @@ with tab2:
             f"Sinyal ML dan Smart Money mungkin kurang akurat."
         )
 
-    # ===== ENSEMBLE DASAR + FUNDAMENTAL + REGIME ADX =====
     raw_ensemble_score, breakdown = ensemble_ai_score(data, volume, ticker)
     signals = get_all_signals(data, volume, ticker)
 
@@ -1499,6 +1497,11 @@ with tab2:
         final_score, signals['macro_status'], MAX_RISK_PCT_WARNING
     )
     st.success(f"⚖️ **Rekomendasi Ukuran Posisi AI:** {sizing_note}")
+
+    # PATCH 2: Simpan ke session_state agar Tab 4 bisa akses
+    st.session_state['_ai_risk_pct'] = float(dyn_risk_pct)
+    st.session_state['_ai_risk_note'] = sizing_note
+    st.session_state['_ai_final_score'] = float(final_score)
 
     st.subheader("🧩 Ensemble Breakdown")
     col1, col2, col3, col4, col5 = st.columns(5)
@@ -1890,7 +1893,27 @@ with tab4:
     with col_cap:
         capital = st.number_input("Modal (Rp)", min_value=0.0, value=100_000_000.0, step=10_000_000.0)
     with col_risk:
-        risk_percent = st.number_input("Risiko per Trade (%)", min_value=0.0, max_value=100.0, value=2.0, step=0.5)
+        # PATCH 3: Integrasi rekomendasi AI
+        ai_risk = st.session_state.get('_ai_risk_pct')
+        ai_note = st.session_state.get('_ai_risk_note', '')
+
+        if 'risk_pct_input_widget' not in st.session_state:
+            st.session_state['risk_pct_input_widget'] = float(ai_risk) if ai_risk else 2.0
+
+        risk_percent = st.number_input(
+            "Risiko per Trade (%)",
+            min_value=0.0, max_value=100.0, step=0.5,
+            key="risk_pct_input_widget",
+            help="Default mengikuti rekomendasi AI jika Tab AI Signal sudah dibuka. Bisa diubah manual."
+        )
+
+        if ai_risk:
+            st.caption(f"🤖 AI: **{ai_risk:.2f}%** — {ai_note}")
+            if st.button("📥 Pakai Rekomendasi AI", key="use_ai_risk_btn", use_container_width=True):
+                st.session_state['risk_pct_input_widget'] = float(ai_risk)
+                st.rerun()
+        else:
+            st.caption("🤖 Buka Tab **AI Signal** dulu untuk rekomendasi ukuran posisi otomatis.")
     with col_sl:
         use_atr_sl = st.checkbox(f"Gunakan ATR-based SL (Entry − {ATR_STOP_MULT:.0f}×ATR)",
                                  value=(atr_for_sl > 0),
