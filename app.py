@@ -12,7 +12,7 @@ import os
 import gc
 import joblib
 
-# ========== PAGE CONFIG WAJIB PALING ATAS (FIX #1) ==========
+# ========== PAGE CONFIG WAJIB PALING ATAS ==========
 st.set_page_config(
     layout="wide",
     page_title="Smart Market Dashboard",
@@ -20,20 +20,19 @@ st.set_page_config(
     menu_items={'Get Help': None, 'Report a bug': None, 'About': None}
 )
 
-# ========== TAMBAHAN UNTUK PORTFOLIO OPTIMIZER ==========
+# ========== PORTFOLIO OPTIMIZER ==========
 try:
     from scipy.optimize import minimize
     SCIPY_AVAILABLE = True
 except ImportError:
     SCIPY_AVAILABLE = False
 
-# ========== DETEKSI ENVIRONMENT (FIX #2: /mount/src) ==========
+# ========== DETEKSI ENVIRONMENT ==========
 IS_CLOUD = (
     os.environ.get('STREAMLIT_SHARING_MODE', '').lower() == 'sharing'
     or os.path.exists('/mount/src')
 )
 
-# ========== FITUR YANG DINONAKTIFKAN DI CLOUD ==========
 ENABLE_NEWS = not IS_CLOUD
 ENABLE_SENTIMENT = not IS_CLOUD
 ENABLE_MULTI_TICKER_ML = True
@@ -84,8 +83,6 @@ IHSG_BLUE_CHIPS = [
 VOLUME_SPIKE_THRESHOLD = 1.8
 BREAKOUT_COOLDOWN_HOURS = 24
 VOLUME_SPIKE_COOLDOWN_HOURS = 6
-
-# ========== PARAMETER BREAKOUT ==========
 BREAKOUT_ATR_MULT = 0.5
 BREAKOUT_MIN_PCT = 0.005
 ATR_STOP_MULT = 2.0
@@ -171,13 +168,12 @@ def fix_ticker(ticker: str) -> str:
         return ticker
     return ticker + '.JK'
 
-# ========== FRAKSI HARGA BEI (round_idx_tick) ==========
+# ========== FRAKSI HARGA BEI ==========
 def round_idx_tick(price: float, ticker: str = "", mode: str = "nearest") -> float:
     if price is None or pd.isna(price) or price <= 0:
         return 0.0
     if ticker and not ticker.upper().endswith(".JK"):
         return round(float(price), 2)
-
     if price < 200:
         tick = 1
     elif price < 500:
@@ -188,36 +184,28 @@ def round_idx_tick(price: float, ticker: str = "", mode: str = "nearest") -> flo
         tick = 10
     else:
         tick = 25
-
     if mode == "floor":
         return float(np.floor(price / tick) * tick)
     elif mode == "ceil":
         return float(np.ceil(price / tick) * tick)
     return float(round(price / tick) * tick)
 
-# ========== FUNDAMENTAL SUMMARY (FIX: normalisasi DivYield & ROE) ==========
+# ========== FUNDAMENTAL SUMMARY ==========
 @st.cache_data(ttl=3600, show_spinner=False)
 def get_fundamental_summary(ticker: str) -> Dict[str, Any]:
-    """
-    Ambil ringkasan fundamental dengan cache 1 jam.
-    FIX: DivYield & ROE di-normalisasi ke persen dengan heuristik
-    (Yahoo kadang return 0.05 = 5%, kadang 5.0 = 5%).
-    """
+    """Ambil ringkasan fundamental (cache 1 jam). DivYield & ROE dinormalisasi ke persen."""
     if not ticker or ticker.startswith("^"):
         return {}
     try:
         info = yf.Ticker(ticker).info
         if not isinstance(info, dict) or len(info) == 0:
             return {}
-
         per = info.get("trailingPE")
         pbv = info.get("priceToBook")
         mcap = info.get("marketCap")
         div_yield = info.get("dividendYield")
         roe = info.get("returnOnEquity")
 
-        # Normalisasi Dividend Yield ke persen
-        # Kasus: 0.05 (5%), 5.0 (5%), atau None
         if div_yield is not None:
             try:
                 dy = float(div_yield)
@@ -227,8 +215,6 @@ def get_fundamental_summary(ticker: str) -> Dict[str, Any]:
         else:
             div_yield_pct = None
 
-        # Normalisasi ROE ke persen
-        # Yahoo hampir selalu return desimal (0.15 = 15%), tapi kadang sudah persen (15.0)
         if roe is not None:
             try:
                 r = float(roe)
@@ -248,14 +234,9 @@ def get_fundamental_summary(ticker: str) -> Dict[str, Any]:
     except Exception:
         return {}
 
-# ========== FUNDAMENTAL ADJUSTMENT (FIX: guard ROE None) ==========
+# ========== FUNDAMENTAL ADJUSTMENT ==========
 def evaluate_fundamental_adjustment(fund: Dict[str, Any]) -> Tuple[float, str]:
-    """
-    Filter penalti/bonus ringan berbasis fundamental. Tidak pernah crash.
-    FIX: PBV > 8 hanya penalti jika ROE tersedia dan rendah.
-         Jika ROE tidak tersedia → netral (tidak penalti sepihak).
-         Jika ROE tinggi → netral (valuasi tinggi wajar untuk growth stock).
-    """
+    """Filter penalti/bonus ringan berbasis fundamental. Tidak pernah crash."""
     if not fund:
         return 0.0, "ℹ️ Data fundamental tidak tersedia (menggunakan 100% teknikal & ML)."
 
@@ -263,24 +244,19 @@ def evaluate_fundamental_adjustment(fund: Dict[str, Any]) -> Tuple[float, str]:
     pbv = fund.get("PBV")
     roe = fund.get("ROE")
 
-    # 1. Perusahaan rugi (PER ≤ 0) → penalti
     if per is not None and per <= 0:
         return -10.0, "⚠️ Fundamental Lemah: Perusahaan tercatat rugi (PER negatif), skor dikurangi 10%."
 
-    # 2. Valuasi mahal (PBV > 8) — hanya penalti jika ROE tersedia & rendah
     if pbv is not None and pbv > 8.0:
         if roe is None:
             return 0.0, f"ℹ️ PBV tinggi ({pbv:.2f}x) tetapi data ROE tidak tersedia — tidak ada penalti."
         if roe < 5.0:
             return -5.0, f"⚠️ Valuasi Mahal: PBV {pbv:.2f}x tinggi dengan ROE {roe:.2f}% rendah, skor dikurangi 5%."
-        # PBV tinggi + ROE sehat → wajar untuk growth stock, netral
         return 0.0, f"✅ Valuasi tinggi (PBV {pbv:.2f}x) tapi ROE {roe:.2f}% sehat — dianggap wajar (growth)."
 
-    # 3. Sehat & murah (PER ≤ 15 & PBV ≤ 2) → bonus
     if per is not None and 0 < per <= 15.0 and pbv is not None and 0 < pbv <= 2.0:
         return 5.0, "✅ Fundamental Sehat & Murah (PER ≤ 15, PBV ≤ 2), skor ditambah 5%."
 
-    # 4. Netral
     return 0.0, "✅ Fundamental Netral / Wajar."
 
 # ========== BREAKOUT CONFIRMATION ==========
@@ -394,7 +370,97 @@ def get_ticker_sector(ticker: str) -> Optional[str]:
             return sector
     return None
 
-# ========== LOAD DATA (FIX ATR: periode per timeframe) ==========
+# ========== AI MODERN: ADX REGIME + XAI + DYNAMIC SIZING (BARU) ==========
+@st.cache_data(ttl=3600, show_spinner=False)
+def get_cached_fundamental(ticker: str) -> Dict[str, Any]:
+    """Alias backward-compat ke get_fundamental_summary (UPPERCASE keys + normalisasi)."""
+    return get_fundamental_summary(ticker)
+
+def detect_market_regime(df: pd.DataFrame) -> Dict[str, Any]:
+    """Deteksi rezim pasar (trending/sideways) via ADX(14)."""
+    if df is None or len(df) < 20:
+        return {"regime": "Unknown", "adx": 0.0, "adj": 0.0,
+                "desc": "ℹ️ Data belum cukup untuk hitung ADX."}
+    try:
+        adx_series = ta.trend.ADXIndicator(
+            high=df['High'], low=df['Low'], close=df['Close'], window=14
+        ).adx()
+        adx_val = float(safe_last(adx_series, 0.0))
+    except Exception:
+        adx_val = 0.0
+
+    if adx_val >= 25.0:
+        return {
+            "regime": "Trending Kuat", "adx": adx_val, "adj": 3.0,
+            "desc": f"🔥 **Rezim Trending Kuat (ADX {adx_val:.1f}):** Tren terarah jelas, sinyal breakout/trend lebih valid (+3%)."
+        }
+    elif adx_val < 20.0:
+        return {
+            "regime": "Sideways / Konsolidasi", "adx": adx_val, "adj": -4.0,
+            "desc": f"⚠️ **Rezim Sideways (ADX {adx_val:.1f}):** Pasar mendatar, waspadai false breakout (-4%)."
+        }
+    else:
+        return {
+            "regime": "Transisi Tren", "adx": adx_val, "adj": 0.0,
+            "desc": f"⚖️ **Rezim Transisi (ADX {adx_val:.1f}):** Momentum tren mulai terbentuk."
+        }
+
+def generate_xai_explanation(breakdown: Dict[str, float], macro_status: str,
+                              fund_adj: float = 0.0, regime_adj: float = 0.0) -> List[str]:
+    """Hasilkan alasan naratif di balik skor akhir (Explainable AI)."""
+    comp_map = {
+        "Rule Engine": breakdown.get("rule", 50.0),
+        "ML Model": breakdown.get("ml", 50.0),
+        "Smart Money": breakdown.get("smart", 50.0),
+        "Momentum Reward": breakdown.get("reward", 50.0),
+    }
+    sorted_comp = sorted(comp_map.items(), key=lambda x: x[1], reverse=True)
+    best_name, best_val = sorted_comp[0]
+    worst_name, worst_val = sorted_comp[-1]
+
+    reasons = []
+    if best_val >= 60:
+        reasons.append(f"🟢 **Pendorong Utama:** `{best_name}` kuat di angka **{best_val:.1f}%**.")
+    else:
+        reasons.append(f"🟡 **Sinyal Terkuat:** `{best_name}` masih moderat di **{best_val:.1f}%**.")
+
+    if worst_val < 50:
+        reasons.append(f"🔴 **Penahan Skor:** `{worst_name}` lemah di angka **{worst_val:.1f}%**.")
+
+    if "OFF" in str(macro_status).upper():
+        reasons.append("🔴 **Faktor Makro:** Pasar global/IHSG **Risk OFF** — sebaiknya selektif.")
+    elif "ON" in str(macro_status).upper():
+        reasons.append("🟢 **Faktor Makro:** Pasar global/IHSG mendukung (**Risk ON**).")
+
+    if fund_adj > 0:
+        reasons.append(f"🟢 **Fundamental:** Memberi bonus **{fund_adj:+.1f}%** (valuasi menarik).")
+    elif fund_adj < 0:
+        reasons.append(f"🔴 **Fundamental:** Memberi penalti **{fund_adj:+.1f}%** (valuasi/rugi).")
+
+    if regime_adj > 0:
+        reasons.append(f"🟢 **Rezim ADX:** Trending kuat menambah **{regime_adj:+.1f}%**.")
+    elif regime_adj < 0:
+        reasons.append(f"🔴 **Rezim ADX:** Sideways mengurangi **{regime_adj:+.1f}%**.")
+
+    return reasons
+
+def get_dynamic_risk_pct(final_score: float, macro_status: str,
+                          max_risk: float = 2.0) -> Tuple[float, str]:
+    """Rekomendasi ukuran risiko per trade berbasis skor akhir & kondisi makro."""
+    is_risk_on = "ON" in str(macro_status).upper()
+    if final_score >= 80 and is_risk_on:
+        return max_risk, f"Porsi Penuh ({max_risk:.1f}% risiko modal — keyakinan tinggi & Risk ON)"
+    elif final_score >= 70:
+        risk = round(max_risk * 0.75, 2)
+        return risk, f"Porsi Menengah ({risk:.1f}% risiko modal — sinyal cukup kuat)"
+    elif final_score >= 60:
+        risk = round(max_risk * 0.5, 2)
+        return risk, f"Porsi Hati-hati / Cicil ({risk:.1f}% risiko modal — keyakinan moderat)"
+    else:
+        risk = round(max_risk * 0.25, 2)
+        return risk, f"Mode Defensif ({risk:.1f}% risiko modal — disarankan Wait & See)"
+
+# ========== LOAD DATA ==========
 def _period_for_timeframe(timeframe: str) -> str:
     if timeframe == "1mo":
         return "2y"
@@ -641,38 +707,32 @@ def train_ml_model(features: pd.DataFrame, labels: pd.Series):
 def ml_prediction_score(df: pd.DataFrame, volume: pd.Series, ticker: str, forward_days: int = 5) -> float:
     if not SKLEARN_AVAILABLE or df.empty or len(df) < 60:
         return 0.5
-
     sig = f"{ticker}:{len(df)}:{safe_last(df['Close'], 0):.4f}"
     cache_key = f"_ml_pred_{ticker}"
     cached = st.session_state.get(cache_key)
     if cached and cached.get('sig') == sig:
         return cached['prob']
-
     features = build_ml_features(df, volume)
     labels = create_labels(df, forward_days)
     if len(features) < 50:
         return 0.5
-
     valid = labels >= 0
     X = features[valid]
     y = labels[valid]
     if len(X) < 30:
         return 0.5
-
     model = train_ml_model(X, y)
     if model is None:
         return 0.5
-
     latest = features.iloc[-1:].fillna(0)
     try:
         prob = float(model.predict_proba(latest)[0][1])
     except Exception:
         return 0.5
-
     st.session_state[cache_key] = {'sig': sig, 'prob': prob}
     return prob
 
-# ========== MULTI-TICKER GLOBAL ML (LEGACY HELPER) ==========
+# ========== MULTI-TICKER GLOBAL ML (LEGACY) ==========
 @st.cache_data(ttl=3600, max_entries=2)
 def build_multi_ticker_dataset(tickers: List[str], period: str = "2y"):
     all_dfs = []
@@ -683,8 +743,7 @@ def build_multi_ticker_dataset(tickers: List[str], period: str = "2y"):
                 continue
             if isinstance(df.columns, pd.MultiIndex):
                 df.columns = df.columns.get_level_values(0)
-            df = df[['Open','High','Low','Close','Volume']].copy()
-            df = df.dropna()
+            df = df[['Open','High','Low','Close','Volume']].copy().dropna()
             df['RSI'] = ta.momentum.rsi(df['Close'], window=14)
             macd = ta.trend.MACD(df['Close'])
             df['MACD'] = macd.macd()
@@ -695,8 +754,7 @@ def build_multi_ticker_dataset(tickers: List[str], period: str = "2y"):
             df['return_5d'] = df['Close'].pct_change(5)
             df['volatility'] = df['Close'].pct_change().rolling(10).std()
             df['target'] = (df['Close'].shift(-5) > df['Close']).astype(int)
-            df = df.dropna()
-            all_dfs.append(df)
+            all_dfs.append(df.dropna())
         except Exception:
             continue
     if not all_dfs:
@@ -1396,16 +1454,20 @@ with tab2:
             f"Sinyal ML dan Smart Money mungkin kurang akurat."
         )
 
-    final_score, breakdown = ensemble_ai_score(data, volume, ticker)
+    # ===== ENSEMBLE DASAR + FUNDAMENTAL + REGIME ADX =====
+    raw_ensemble_score, breakdown = ensemble_ai_score(data, volume, ticker)
     signals = get_all_signals(data, volume, ticker)
 
-    # ===== FUNDAMENTAL ADJUSTMENT =====
     fund_adj, fund_msg = evaluate_fundamental_adjustment(get_fundamental_summary(ticker))
-    final_score_raw = final_score
-    final_score = float(np.clip(final_score + fund_adj, 0, 100))
+    regime_info = detect_market_regime(data)
+    regime_adj = regime_info["adj"]
 
-    st.header("🎯 PRIMARY DECISION (Ensemble + Fundamental)")
-    st.metric("Final AI Score", f"{final_score:.1f}%")
+    final_score = float(np.clip(raw_ensemble_score + fund_adj + regime_adj, 0, 100))
+    total_adj = fund_adj + regime_adj
+
+    st.header("🎯 PRIMARY DECISION (Ensemble + Fundamental + Regime)")
+    st.metric("Final AI Score", f"{final_score:.1f}%",
+              delta=f"{total_adj:+.1f}% adj (Fund & ADX)")
     if final_score >= 75:
         st.success("🚀 STRONG BUY SIGNAL")
     elif final_score >= 60:
@@ -1414,10 +1476,29 @@ with tab2:
         st.warning("⚠️ NEUTRAL / WAIT")
     else:
         st.error("🔻 SELL / AVOID")
-    st.caption("Ensemble: Rule (25%) + ML (25%) + Smart Money (20%) + Macro (20%) + Momentum Reward (10%)")
-    if fund_adj != 0:
-        st.caption(f"📊 **Ensemble Score:** {final_score_raw:.1f}% → **Setelah Penyesuaian Fundamental:** {final_score:.1f}% ({fund_adj:+.1f})")
+    st.caption("Ensemble Dasar: Rule (25%) + ML (25%) + Smart Money (20%) + Macro (20%) + Momentum (10%) + Penyesuaian Fundamental & ADX.")
+
+    if total_adj != 0:
+        st.caption(
+            f"📊 **Ensemble Score:** {raw_ensemble_score:.1f}% → "
+            f"**Setelah Penyesuaian:** {final_score:.1f}% "
+            f"(Fundamental {fund_adj:+.1f}%, Regime {regime_adj:+.1f}%)"
+        )
+
     st.caption(fund_msg)
+    st.info(regime_info["desc"])
+
+    xai_reasons = generate_xai_explanation(
+        breakdown, signals['macro_status'], fund_adj=fund_adj, regime_adj=regime_adj
+    )
+    with st.expander("🧠 Kenapa AI Memberi Skor Ini? (Penjelasan XAI)", expanded=False):
+        for r in xai_reasons:
+            st.markdown(r)
+
+    dyn_risk_pct, sizing_note = get_dynamic_risk_pct(
+        final_score, signals['macro_status'], MAX_RISK_PCT_WARNING
+    )
+    st.success(f"⚖️ **Rekomendasi Ukuran Posisi AI:** {sizing_note}")
 
     st.subheader("🧩 Ensemble Breakdown")
     col1, col2, col3, col4, col5 = st.columns(5)
@@ -1426,7 +1507,7 @@ with tab2:
     col3.metric("Smart Money", f"{breakdown['smart']:.1f}%")
     col4.metric("Macro", signals['macro_status'], delta=f"{breakdown['macro']:.1f}%")
     col5.metric("Momentum Reward", f"{breakdown['reward']:.1f}%")
-    st.caption(f"Fundamental Adjustment: **{fund_adj:+.1f}%** (tidak termasuk breakdown di atas)")
+    st.caption(f"Penyesuaian: **Fundamental {fund_adj:+.1f}%** | **Regime ADX {regime_adj:+.1f}%** (tidak termasuk breakdown di atas)")
 
     with st.expander("Lihat Detail Komponen"):
         st.write("**Rule Engine:** Trend (Close>SMA20, SMA20>SMA50, MACD>Signal) + bonus RSI oversold + konfirmasi volume. RSI<30 & harga<SMA20 → di-blacklist (falling knife).")
@@ -1434,7 +1515,9 @@ with tab2:
         st.write("**Smart Money:** CMF, AD trend, volume spike, harga vs SMA20.")
         st.write("**Macro:** IHSG trend, USD/IDR, Nasdaq.")
         st.write("**Momentum Reward:** Frekuensi hari naik + magnitude (Sharpe-like, sigmoid) dalam 20 hari terakhir.")
-        st.write("**Fundamental Adjustment:** PER ≤ 0 → -10% (rugi), PBV > 8 & ROE tersedia & ROE < 5% → -5% (mahal), PER ≤ 15 & PBV ≤ 2 → +5% (murah sehat). Jika ROE tidak tersedia → tidak penalti. Cache 1 jam.")
+        st.write("**Fundamental Adjustment:** PER ≤ 0 → -10% (rugi). PBV > 8 & ROE tersedia & ROE < 5% → -5%. PBV > 8 & ROE sehat/tidak ada → netral. PER ≤ 15 & PBV ≤ 2 → +5%. Cache 1 jam.")
+        st.write("**Market Regime (ADX):** ADX ≥ 25 = Trending Kuat (+3%). 20 ≤ ADX < 25 = Transisi (0%). ADX < 20 = Sideways (-4%). Waspadai false breakout saat sideways.")
+        st.write("**Dynamic Position Sizing:** Skor ≥80 & Risk ON → 2% risiko. Skor ≥70 → 1.5%. Skor ≥60 → 1%. Skor <60 → 0.5%. Selalu sesuaikan dengan toleransi pribadi.")
 
     st.divider()
     st.subheader("🎯 Risk Meter")
@@ -2012,6 +2095,7 @@ with tab6:
         **SMA20/50**: Harga > SMA = uptrend  
         **MACD > Signal**: Bullish  
         **ATR (14)**: Average True Range — ukuran volatilitas harga. Dipakai untuk filter breakout & stop loss dinamis.  
+        **ADX (14)**: Average Directional Index — ukuran kekuatan tren. ≥25 trending, <20 sideways.  
         **Volume > Volume MA**: Volume di atas rata-rata  
         **AD > 0**: Akumulasi (tekanan beli)  
         **CMF > 0**: Tekanan beli  
@@ -2019,19 +2103,22 @@ with tab6:
         **ATR-based Stop Loss**: SL = Entry − 2×ATR (menyesuaikan volatilitas saham).  
         **Confirmed Breakout**: Harga close > resistance + max(0.5% × resistance, 0.5×ATR). Menghindari fake breakout.  
         **Fraksi Harga BEI**: Rp 1 (<200), Rp 2 (200-500), Rp 5 (500-2000), Rp 10 (2000-5000), Rp 25 (≥5000). Entry → terdekat, SL & Target → floor.  
-        **Fundamental Adjustment**: PER ≤ 0 → -10% (rugi). PBV > 8 & ROE tersedia & ROE < 5% → -5% (mahal). PBV > 8 & ROE sehat → netral (growth wajar). PBV > 8 & ROE tidak ada → netral (tidak penalti). PER ≤ 15 & PBV ≤ 2 → +5% (murah sehat). Data dari Yahoo .info, cache 1 jam.  
+        **Fundamental Adjustment**: PER ≤ 0 → -10% (rugi). PBV > 8 & ROE tersedia & ROE < 5% → -5%. PBV > 8 & ROE sehat/tidak ada → netral. PER ≤ 15 & PBV ≤ 2 → +5%. Cache 1 jam.  
+        **Market Regime (ADX)**: Trending ≥25 → +3%. Transisi 20-25 → 0%. Sideways <20 → -4%.  
+        **Dynamic Sizing**: Skor ≥80 & Risk ON → 2% risiko. ≥70 → 1.5%. ≥60 → 1%. <60 → 0.5%.  
+        **XAI (Explainable AI)**: Penjelasan naratif komponen apa yang mendorong/menahan skor.  
         **Max Drawdown (MDD)**: Penurunan terbesar dari puncak ekuitas. Semakin kecil, semakin baik.  
         **Profit Factor**: Total profit / total loss. >1 = profitable.  
         **Win Rate**: Persentase transaksi profit.  
-        **Ensemble AI Score**: Gabungan Rule (25%), ML (25%), Smart Money (20%), Macro (20%), Momentum Reward (10%) + Penyesuaian Fundamental (±5/10)  
+        **Ensemble AI Score**: Rule (25%) + ML (25%) + Smart Money (20%) + Macro (20%) + Momentum (10%) + Fund & ADX  
         **Rule Engine**: Trend-following (Close>SMA20, SMA20>SMA50, MACD>Signal) + bonus RSI<40 + konfirmasi volume. RSI<30 & harga<SMA20 → blacklist falling knife  
-        **ML Model**: RandomForest dengan fitur TERSTANDAR (rasio: dist_SMA20, dist_SMA50, MACD_diff, vol_ratio, return_5d, volatility) — menghilangkan bias nominal harga lintas saham  
+        **ML Model**: RandomForest dengan fitur TERSTANDAR (rasio: dist_SMA20, dist_SMA50, MACD_diff, vol_ratio, return_5d, volatility)  
         **Smart Money**: Deteksi akumulasi/distribusi institusi  
         **Macro Filter**: Risk ON/OFF berdasarkan IHSG, USD/IDR, Nasdaq  
         **Momentum Reward**: Frekuensi hari naik + magnitude (Sharpe-like, sigmoid) dalam 20 hari terakhir  
         **Multi Timeframe**: Bullish jika harga > SMA20 di daily, weekly, monthly  
         **Portfolio Optimizer**: Mean-variance optimization untuk alokasi aset optimal  
-        **PRIMARY vs SECONDARY**: Hanya Ensemble yang menjadi rekomendasi utama. Panel lain adalah konfirmasi sekunder.
+        **PRIMARY vs SECONDARY**: Hanya Ensemble yang menjadi rekomendasi utama. Panel lain konfirmasi sekunder.
         """)
 
 # ========== TAB 7: SMART MONEY ==========
