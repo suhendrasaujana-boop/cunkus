@@ -1401,10 +1401,96 @@ st.markdown(f"""
 st.markdown("---")
 
 # ========== TABS ==========
-tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8, tab9 = st.tabs([
-    "📈 Grafik", "🤖 AI Signal", "🔍 Scanner", "📁 Portfolio",
+tab0, tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8, tab9 = st.tabs([
+    "🎯 Keputusan", "📈 Grafik", "🤖 AI Signal", "🔍 Scanner", "📁 Portfolio",
     "🧪 Backtest", "📖 Info", "🏦 Smart Money", "🌍 Macro Market", "🔄 Sector Flow"
 ])
+
+# ========== TAB 0: KEPUTUSAN FINAL (ALL-IN-ONE) ==========
+with tab0:
+    st.header(f"🎯 Ringkasan Keputusan Final — {ticker}")
+
+    raw_ens_0, brk_0 = ensemble_ai_score(data, volume, ticker)
+    sig_0 = get_all_signals(data, volume, ticker)
+    fund_adj_0, fund_msg_0 = evaluate_fundamental_adjustment(get_fundamental_summary(ticker))
+    reg_0 = detect_market_regime(data)
+    score_0 = float(np.clip(raw_ens_0 + fund_adj_0 + reg_0["adj"], 0, 100))
+    dyn_risk_0, sizing_note_0 = get_dynamic_risk_pct(score_0, sig_0['macro_status'], MAX_RISK_PCT_WARNING)
+
+    # Sinkronkan ke session_state untuk Tab Portfolio
+    st.session_state['_ai_risk_pct'] = float(dyn_risk_0)
+    st.session_state['_ai_risk_note'] = sizing_note_0
+    st.session_state['_ai_final_score'] = float(score_0)
+
+    c_v1, c_v2, c_v3 = st.columns([1.2, 1.2, 1.6])
+    with c_v1:
+        st.metric("Skor Akhir AI", f"{score_0:.1f}%", delta=f"{(fund_adj_0 + reg_0['adj']):+.1f}% Fund/ADX")
+    with c_v2:
+        st.metric("Kondisi Pasar & Sektor", f"{sig_0['macro_status']}", delta=f"Lead: {sig_0['best_sector']}")
+    with c_v3:
+        if score_0 >= 75:
+            st.success("🚀 **KEPUTUSAN: STRONG BUY** — Sinyal kuat, layak eksekusi sesuai rencana.")
+        elif score_0 >= 60:
+            st.info("🟡 **KEPUTUSAN: BUY / CICIL** — Cukup positif, masuk bertahap.")
+        elif score_0 >= 45:
+            st.warning("⚠️ **KEPUTUSAN: WAIT & SEE** — Arah belum jelas, tahan pembelian.")
+        else:
+            st.error("🔻 **KEPUTUSAN: AVOID / SELL** — Tren lemah atau berisiko tinggi.")
+
+    st.caption(f"{fund_msg_0} | {reg_0['desc']}")
+
+    st.subheader("📋 Rencana Harga Order (Fraksi BEI)")
+    p_now = safe_last(data['Close'])
+    sup_0 = safe_last(data['support'], p_now * 0.95)
+    res_0 = safe_last(data['resistance'], p_now * 1.05)
+    entry_0 = round_idx_tick((sup_0 + p_now) / 2, ticker, mode="nearest")
+
+    if atr_display > 0 and (entry_0 - ATR_STOP_MULT * atr_display) > 0:
+        sl_0 = round_idx_tick(entry_0 - ATR_STOP_MULT * atr_display, ticker, mode="floor")
+    else:
+        sl_0 = round_idx_tick(sup_0 * 0.97, ticker, mode="floor")
+
+    tp_0 = round_idx_tick(res_0, ticker, mode="floor")
+    risk_per_share_0 = entry_0 - sl_0
+    rr_0 = (tp_0 - entry_0) / risk_per_share_0 if risk_per_share_0 > 0 else 0.0
+
+    cp1, cp2, cp3, cp4 = st.columns(4)
+    cp1.metric("🎯 Area Beli (Entry)", f"Rp {entry_0:,.0f}")
+    cp2.metric("🛑 Batas Rugi (Stop Loss)", f"Rp {sl_0:,.0f}", delta=f"-{risk_per_share_0:,.0f}/lbr", delta_color="inverse")
+    cp3.metric("💰 Target Jual (TP 1)", f"Rp {tp_0:,.0f}", delta=f"+{max(0.0, tp_0 - entry_0):,.0f}/lbr")
+    cp4.metric("⚖️ Risk : Reward", f"1 : {rr_0:.2f}", delta="Ideal (>1:2)" if rr_0 >= 2 else "Ketat (<1:2)")
+
+    st.subheader("🧮 Hitung Jumlah Lot Aman (Otomatis)")
+    ck1, ck2 = st.columns([1, 2])
+    with ck1:
+        modal_quick = st.number_input("Masukkan Modal Anda (Rp)", min_value=100_000.0, value=10_000_000.0, step=1_000_000.0, key="quick_modal_tab0")
+    with ck2:
+        st.info(f"🤖 **Alokasi Risiko AI:** {sizing_note_0}")
+        if risk_per_share_0 > 0 and entry_0 > 0:
+            max_loss_rp = modal_quick * (dyn_risk_0 / 100.0)
+            rec_shares = int(max_loss_rp / risk_per_share_0)
+            rec_lots = rec_shares // 100
+            total_buy_rp = rec_lots * 100 * entry_0
+            if total_buy_rp > modal_quick:
+                rec_lots = int(modal_quick // (entry_0 * 100))
+                total_buy_rp = rec_lots * 100 * entry_0
+            st.success(
+                f"✅ **Maksimal Beli Aman:** **{rec_lots:,} Lot** ({rec_lots * 100:,} lembar) | "
+                f"**Total Modal Terpakai:** Rp {total_buy_rp:,.0f} | "
+                f"**Maksimal Risiko Jika Kena SL:** Rp {rec_lots * 100 * risk_per_share_0:,.0f}"
+            )
+        else:
+            st.warning("Jarak Entry dan Stop Loss terlalu rapat untuk menghitung lot.")
+
+    xai_0 = generate_xai_explanation(brk_0, sig_0['macro_status'], fund_adj=fund_adj_0, regime_adj=reg_0["adj"])
+    mtf_0 = get_multi_timeframe_trend(ticker)
+    with st.expander("🧠 Alasan Lengkap & Konfirmasi Multi-Timeframe", expanded=True):
+        for r in xai_0:
+            st.markdown(r)
+        st.markdown(
+            f"🧭 **Tren Multi-Timeframe:** Daily `{mtf_0['Daily']}` | Weekly `{mtf_0['Weekly']}` | Monthly `{mtf_0['Monthly']}` &nbsp;|&nbsp; "
+            f"🏦 **Smart Money:** `{sig_0['smart_status']} ({sig_0['smart_score']}/4)`"
+        )
 
 # ========== TAB 1: GRAFIK ==========
 with tab1:
