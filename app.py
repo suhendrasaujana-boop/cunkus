@@ -282,13 +282,29 @@ def get_ticker_sector(ticker: str) -> Optional[str]:
             return sector
     return None
 
-# ========== LOAD DATA ==========
+# ========== LOAD DATA (FIX ATR: periode per timeframe) ==========
+# Alasan: ATR(14) & RSI(14) butuh ≥14 bar; SMA50 butuh 50 bar.
+# - 1d  : DATA_PERIOD (6mo Cloud / 2y local) — sudah cukup banyak
+# - 1wk : 2y (~104 bar) — aman untuk ATR14, RSI14, SMA50, dan multi-TF trend
+# - 1mo : 2y (~24 bar) — cukup untuk ATR14 & RSI14 (SMA50 pakai min_periods=1)
+def _period_for_timeframe(timeframe: str) -> str:
+    if timeframe == "1mo":
+        return "2y"
+    if timeframe == "1wk":
+        return "2y"
+    return DATA_PERIOD  # "1d" → 6mo Cloud / 2y local
+
 @st.cache_data(ttl=CACHE_TTL, max_entries=20)
 def load_data(ticker: str, timeframe: str) -> pd.DataFrame:
+    fetch_period = _period_for_timeframe(timeframe)
     try:
-        df = yf.download(ticker, period=DATA_PERIOD, interval=timeframe, progress=False, auto_adjust=False)
+        df = yf.download(ticker, period=fetch_period, interval=timeframe,
+                         progress=False, auto_adjust=False)
+        # Fallback: kalau kosong, coba periode lebih pendek
         if df.empty:
-            df = yf.download(ticker, period="3mo", interval=timeframe, progress=False, auto_adjust=False)
+            fallback = "1y" if timeframe == "1mo" else ("6mo" if timeframe == "1wk" else "3mo")
+            df = yf.download(ticker, period=fallback, interval=timeframe,
+                             progress=False, auto_adjust=False)
         if df.empty or len(df) < 2:
             return pd.DataFrame()
         if isinstance(df.columns, pd.MultiIndex):
@@ -389,10 +405,17 @@ def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
         df['BB_middle'] = np.nan
         df['BB_lower'] = np.nan
 
+    # ===== ATR (Average True Range) — defensive fix =====
+    # Gunakan salinan yang di-ffill/bfill HANYA untuk input ATR,
+    # agar ATR tidak all-NaN jika ada bar dengan OHLC NaN (halt/suspensi).
+    # df['High'], df['Low'], df['Close'] ASLI tidak diubah.
     try:
         if len(df) >= 14 and 'High' in df.columns and 'Low' in df.columns:
+            high_clean = df['High'].ffill().bfill()
+            low_clean = df['Low'].ffill().bfill()
+            close_clean = df['Close'].ffill().bfill()
             df['ATR'] = ta.volatility.average_true_range(
-                df['High'], df['Low'], df['Close'], window=14
+                high_clean, low_clean, close_clean, window=14
             )
         else:
             df['ATR'] = np.nan
@@ -408,7 +431,9 @@ def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
 
     if 'RSI' in df.columns:
         df['RSI'] = df['RSI'].fillna(50)
-    for col in ['MACD', 'MACD_signal', 'AD', 'CMF', 'ATR', 'Volume_MA',
+    # Catatan: ATR TIDAK di-fillna(0) agar bisa dideteksi sebagai "belum tersedia"
+    # (ditampilkan "N/A" di UI). Fill hanya untuk indikator lain.
+    for col in ['MACD', 'MACD_signal', 'AD', 'CMF', 'Volume_MA',
                 'BB_upper', 'BB_middle', 'BB_lower']:
         if col in df.columns:
             df[col] = df[col].fillna(0)
@@ -1149,7 +1174,7 @@ if len(data) < 50:
 if not data.empty and len(data) > 1:
     current_price = safe_last(data['Close'])
     prev_resistance = data['resistance'].iloc[-2]
-    atr_val_alert = safe_last(data['ATR'], 0.0)
+    atr_val_alert = safe_last(data['ATR'], 0.0) if 'ATR' in data.columns and pd.notna(data['ATR'].iloc[-1]) else 0.0
     if should_notify_breakout(current_price, prev_resistance, atr_val_alert):
         excess_pct = (current_price - prev_resistance) / prev_resistance * 100
         show_notification(
@@ -1179,14 +1204,24 @@ last_low = safe_last(data['Low'])
 prev_close = data['Close'].iloc[-2] if len(data) > 1 else last_close
 change = last_close - prev_close
 change_pct = (change / prev_close) * 100 if prev_close != 0 else 0
-atr_display = safe_last(data['ATR'], 0.0) if 'ATR' in data.columns else 0.0
+
+# FIX ATR Display: tampilkan "N/A" jika ATR belum tersedia (data < 14 bar atau error)
+if 'ATR' in data.columns and len(data) > 0 and pd.notna(data['ATR'].iloc[-1]) and data['ATR'].iloc[-1] > 0:
+    atr_display = float(data['ATR'].iloc[-1])
+    atr_display_str = f"{atr_display:.2f}"
+else:
+    atr_display = 0.0
+    atr_display_str = "N/A"
+
+atr_help_text = "Average True Range — ukuran volatilitas. Dipakai untuk filter breakout & stop loss."
+if atr_display_str == "N/A":
+    atr_help_text += f" ⚠️ Belum tersedia ({len(data)} bar < 14 minimum untuk ATR)."
 
 col1, col2, col3, col4 = st.columns(4)
 col1.metric("Harga Terakhir", f"{last_close:.2f}", f"{change_pct:.2f}%", delta_color="normal")
 col2.metric("Hari Ini - Tertinggi", f"{last_high:.2f}")
 col3.metric("Hari Ini - Terendah", f"{last_low:.2f}")
-col4.metric("ATR (14)", f"{atr_display:.2f}",
-            help="Average True Range — ukuran volatilitas. Dipakai untuk filter breakout & stop loss.")
+col4.metric("ATR (14)", atr_display_str, help=atr_help_text)
 
 ad_val = safe_last(data['AD'])
 cmf_val = safe_last(data['CMF'])
@@ -1196,7 +1231,7 @@ st.markdown(f"""
 <div style="background-color: #f0f2f6; padding: 10px; border-radius: 10px; margin-bottom: 10px;">
     <b>📊 Akumulasi/Distribusi (AD):</b> {ad_status} ({ad_val:.2f}) &nbsp;&nbsp;|&nbsp;&nbsp;
     <b>💰 Chaikin Money Flow (CMF20):</b> {cmf_status} ({cmf_val:.3f}) &nbsp;&nbsp;|&nbsp;&nbsp;
-    <b>📏 ATR(14):</b> {atr_display:.2f}
+    <b>📏 ATR(14):</b> {atr_display_str}
 </div>
 """, unsafe_allow_html=True)
 
@@ -1380,7 +1415,7 @@ with tab2:
         resistance = safe_last(data['resistance'], price * 1.05)
         entry = (support + price) / 2
 
-        atr_val = safe_last(data['ATR'], 0.0)
+        atr_val = atr_display  # pakai nilai yang sudah divalidasi (0 jika N/A)
         if atr_val > 0:
             sl_atr = entry - ATR_STOP_MULT * atr_val
             if 0 < sl_atr < entry:
@@ -1401,7 +1436,7 @@ with tab2:
         col_e.metric("🎯 Smart Entry", f"{entry:.2f}")
         col_s.metric("🛑 Stoploss", f"{stoploss:.2f}", help=sl_method)
         col_t.metric("💰 Target 1", f"{target1:.2f}")
-        st.caption(f"**Stop Loss method:** {sl_method} | ATR(14) = {atr_val:.2f}")
+        st.caption(f"**Stop Loss method:** {sl_method} | ATR(14) = {atr_display_str}")
         st.write(f"**Risk Reward Ratio:** 1 : {rr:.2f}")
         if rr > 2:
             st.success("Good Trade Setup")
@@ -1606,7 +1641,7 @@ with tab4:
 
     st.divider()
     st.subheader("📐 Position Sizing Calculator")
-    atr_for_sl = safe_last(data['ATR'], 0.0)
+    atr_for_sl = atr_display  # 0 jika N/A
     atr_sl_default = (last_close - ATR_STOP_MULT * atr_for_sl) if (atr_for_sl > 0 and last_close > ATR_STOP_MULT * atr_for_sl) else (last_close * 0.97 if last_close else 0.0)
 
     col_cap, col_risk, col_sl = st.columns(3)
