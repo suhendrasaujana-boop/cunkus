@@ -1274,8 +1274,14 @@ with st.sidebar:
     if IS_CLOUD:
         st.info("☁️ **Mode Cloud** - Performa optimal. Model ML menggunakan data per ticker.")
 
-    ticker_input = st.text_input("Ticker", DEFAULT_TICKER, help="Contoh: BBCA, BBRI, ASII, atau ^JKSE untuk IHSG.")
+    # FEATURE 2: URL QUERY PARAMS FOR TICKER
+    url_ticker = st.query_params.get("ticker", DEFAULT_TICKER)
+    ticker_input = st.text_input("Ticker", value=url_ticker, help="Contoh: BBCA, BBRI, ASII, atau ^JKSE untuk IHSG.")
     ticker = fix_ticker(ticker_input)
+    
+    if st.query_params.get("ticker") != ticker:
+        st.query_params["ticker"] = ticker
+        
     if ticker != ticker_input:
         st.info(f"Format: {ticker}")
 
@@ -1435,10 +1441,17 @@ raw_ens_main, brk_main = ensemble_ai_score(data, volume, ticker)
 sig_main = get_all_signals(data, volume, ticker)
 fund_adj_main, fund_msg_main = evaluate_fundamental_adjustment(get_fundamental_summary(ticker))
 reg_main = detect_market_regime(data)
-score_main = float(np.clip(raw_ens_main + fund_adj_main + reg_main["adj"], 0, 100))
+regime_adj_main = reg_main["adj"]
+total_adj_main = fund_adj_main + regime_adj_main
+score_main = float(np.clip(raw_ens_main + total_adj_main, 0, 100))
 dyn_risk_main, sizing_note_main = get_dynamic_risk_pct(score_main, sig_main['macro_status'], MAX_RISK_PCT_WARNING)
 corp_event_msg = check_upcoming_corporate_event(ticker)
+xai_reasons_main = generate_xai_explanation(
+    brk_main, sig_main['macro_status'], fund_adj=fund_adj_main, regime_adj=regime_adj_main
+)
+mtf_main = get_multi_timeframe_trend(ticker)
 
+# Sinkronkan ke session_state untuk Tab 4 (Portfolio)
 st.session_state['_ai_risk_pct'] = float(dyn_risk_main)
 st.session_state['_ai_risk_note'] = sizing_note_main
 st.session_state['_ai_final_score'] = float(score_main)
@@ -1452,33 +1465,31 @@ tab0, tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8, tab9 = st.tabs([
 # ========== TAB 0: KEPUTUSAN FINAL (ALL-IN-ONE) ==========
 with tab0:
     st.header(f"🎯 Ringkasan Keputusan Final — {ticker}")
-    
+
+    # FEATURE 3: LIQUIDITY WARNING
+    avg_daily_val = safe_last(data['Close']) * safe_last(data['Volume_MA'])
+    if avg_daily_val > 0 and avg_daily_val < 1_000_000_000:
+        st.warning("⚠️ **Saham kurang likuid** (rata-rata nilai transaksi harian < Rp 1 Miliar). Waspadai risiko susah jual dan harga mudah dimanipulasi.")
+
     if corp_event_msg:
         st.warning(corp_event_msg)
 
-    score_0 = score_main
-    fund_adj_0 = fund_adj_main
-    reg_0 = reg_main
-    sig_0 = sig_main
-    sizing_note_0 = sizing_note_main
-    brk_0 = brk_main
-
     c_v1, c_v2, c_v3 = st.columns([1.2, 1.2, 1.6])
     with c_v1:
-        st.metric("Skor Akhir AI", f"{score_0:.1f}%", delta=f"{(fund_adj_0 + reg_0['adj']):+.1f}% Fund/ADX")
+        st.metric("Skor Akhir AI", f"{score_main:.1f}%", delta=f"{total_adj_main:+.1f}% Fund/ADX")
     with c_v2:
-        st.metric("Kondisi Pasar & Sektor", f"{sig_0['macro_status']}", delta=f"Lead: {sig_0['best_sector']}")
+        st.metric("Kondisi Pasar & Sektor", f"{sig_main['macro_status']}", delta=f"Lead: {sig_main['best_sector']}")
     with c_v3:
-        if score_0 >= 75:
+        if score_main >= 75:
             st.success("🚀 **KEPUTUSAN: STRONG BUY** — Sinyal kuat, layak eksekusi sesuai rencana.")
-        elif score_0 >= 60:
+        elif score_main >= 60:
             st.info("🟡 **KEPUTUSAN: BUY / CICIL** — Cukup positif, masuk bertahap.")
-        elif score_0 >= 45:
+        elif score_main >= 45:
             st.warning("⚠️ **KEPUTUSAN: WAIT & SEE** — Arah belum jelas, tahan pembelian.")
         else:
             st.error("🔻 **KEPUTUSAN: AVOID / SELL** — Tren lemah atau berisiko tinggi.")
 
-    st.caption(f"{fund_msg_main} | {reg_0['desc']}")
+    st.caption(f"{fund_msg_main} | {reg_main['desc']}")
 
     st.subheader("📋 Rencana Harga Order (Fraksi BEI)")
     p_now = safe_last(data['Close'])
@@ -1506,7 +1517,7 @@ with tab0:
     with ck1:
         modal_quick = st.number_input("Masukkan Modal Anda (Rp)", min_value=100_000.0, value=10_000_000.0, step=1_000_000.0, key="quick_modal_tab0")
     with ck2:
-        st.info(f"🤖 **Alokasi Risiko AI:** {sizing_note_0}")
+        st.info(f"🤖 **Alokasi Risiko AI:** {sizing_note_main}")
         if risk_per_share_0 > 0 and entry_0 > 0:
             max_loss_rp = modal_quick * (dyn_risk_main / 100.0)
             rec_shares = int(max_loss_rp / risk_per_share_0)
@@ -1520,17 +1531,27 @@ with tab0:
                 f"**Total Modal Terpakai:** Rp {total_buy_rp:,.0f} | "
                 f"**Maksimal Risiko Jika Kena SL:** Rp {rec_lots * 100 * risk_per_share_0:,.0f}"
             )
+            
+            # FEATURE 1: SAVE TO PORTFOLIO BUTTON
+            if rec_lots > 0:
+                if st.button("📥 Catat ke Portfolio (1 Klik)", use_container_width=True, type="primary", key="btn_save_port_tab0"):
+                    st.session_state.portfolio.append({
+                        'ticker': ticker,
+                        'entry_date': date.today().strftime('%Y-%m-%d'),
+                        'entry_price': float(entry_0),
+                        'shares': int(rec_lots * 100)
+                    })
+                    st.toast(f"✅ {ticker} {rec_lots} Lot berhasil dicatat di Portfolio!", icon="💼")
+                    # Tidak pakai st.rerun() agar tidak kembali ke Tab 0, biarkan state sinkron
         else:
             st.warning("Jarak Entry dan Stop Loss terlalu rapat untuk menghitung lot.")
 
-    xai_0 = generate_xai_explanation(brk_0, sig_0['macro_status'], fund_adj=fund_adj_0, regime_adj=reg_0["adj"])
-    mtf_0 = get_multi_timeframe_trend(ticker)
     with st.expander("🧠 Alasan Lengkap & Konfirmasi Multi-Timeframe", expanded=True):
-        for r in xai_0:
+        for r in xai_reasons_main:
             st.markdown(r)
         st.markdown(
-            f"🧭 **Tren Multi-Timeframe:** Daily `{mtf_0['Daily']}` | Weekly `{mtf_0['Weekly']}` | Monthly `{mtf_0['Monthly']}` &nbsp;|&nbsp; "
-            f"🏦 **Smart Money:** `{sig_0['smart_status']} ({sig_0['smart_score']}/4)`"
+            f"🧭 **Tren Multi-Timeframe:** Daily `{mtf_main['Daily']}` | Weekly `{mtf_main['Weekly']}` | Monthly `{mtf_main['Monthly']}` &nbsp;|&nbsp; "
+            f"🏦 **Smart Money:** `{sig_main['smart_status']} ({sig_main['smart_score']}/4)`"
         )
 
 # ========== TAB 1: GRAFIK ==========
@@ -1580,58 +1601,43 @@ with tab2:
             f"Sinyal ML dan Smart Money mungkin kurang akurat."
         )
 
-    raw_ensemble_score = raw_ens_main
-    breakdown = brk_main
-    signals = sig_main
-    fund_adj = fund_adj_main
-    fund_msg = fund_msg_main
-    regime_info = reg_main
-    regime_adj = regime_info["adj"]
-    final_score = score_main
-    total_adj = fund_adj + regime_adj
-    dyn_risk_pct = dyn_risk_main
-    sizing_note = sizing_note_main
-
     st.header("🎯 PRIMARY DECISION (Ensemble + Fundamental + Regime)")
-    st.metric("Final AI Score", f"{final_score:.1f}%",
-              delta=f"{total_adj:+.1f}% adj (Fund & ADX)")
-    if final_score >= 75:
+    st.metric("Final AI Score", f"{score_main:.1f}%",
+              delta=f"{total_adj_main:+.1f}% adj (Fund & ADX)")
+    if score_main >= 75:
         st.success("🚀 STRONG BUY SIGNAL")
-    elif final_score >= 60:
+    elif score_main >= 60:
         st.info("🟡 BUY / HOLD")
-    elif final_score >= 45:
+    elif score_main >= 45:
         st.warning("⚠️ NEUTRAL / WAIT")
     else:
         st.error("🔻 SELL / AVOID")
     st.caption("Ensemble Dasar: Rule (25%) + ML (25%) + Smart Money (20%) + Macro (20%) + Momentum (10%) + Penyesuaian Fundamental & ADX.")
 
-    if total_adj != 0:
+    if total_adj_main != 0:
         st.caption(
-            f"📊 **Ensemble Score:** {raw_ensemble_score:.1f}% → "
-            f"**Setelah Penyesuaian:** {final_score:.1f}% "
-            f"(Fundamental {fund_adj:+.1f}%, Regime {regime_adj:+.1f}%)"
+            f"📊 **Ensemble Score:** {raw_ens_main:.1f}% → "
+            f"**Setelah Penyesuaian:** {score_main:.1f}% "
+            f"(Fundamental {fund_adj_main:+.1f}%, Regime {regime_adj_main:+.1f}%)"
         )
 
-    st.caption(fund_msg)
-    st.info(regime_info["desc"])
+    st.caption(fund_msg_main)
+    st.info(reg_main["desc"])
 
-    xai_reasons = generate_xai_explanation(
-        breakdown, signals['macro_status'], fund_adj=fund_adj, regime_adj=regime_adj
-    )
     with st.expander("🧠 Kenapa AI Memberi Skor Ini? (Penjelasan XAI)", expanded=False):
-        for r in xai_reasons:
+        for r in xai_reasons_main:
             st.markdown(r)
 
-    st.success(f"⚖️ **Rekomendasi Ukuran Posisi AI:** {sizing_note}")
+    st.success(f"⚖️ **Rekomendasi Ukuran Posisi AI:** {sizing_note_main}")
 
     st.subheader("🧩 Ensemble Breakdown")
     col1, col2, col3, col4, col5 = st.columns(5)
-    col1.metric("Rule Engine", f"{breakdown['rule']:.1f}%")
-    col2.metric("ML Model", f"{breakdown['ml']:.1f}%")
-    col3.metric("Smart Money", f"{breakdown['smart']:.1f}%")
-    col4.metric("Macro", signals['macro_status'], delta=f"{breakdown['macro']:.1f}%")
-    col5.metric("Momentum Reward", f"{breakdown['reward']:.1f}%")
-    st.caption(f"Penyesuaian: **Fundamental {fund_adj:+.1f}%** | **Regime ADX {regime_adj:+.1f}%** (tidak termasuk breakdown di atas)")
+    col1.metric("Rule Engine", f"{brk_main['rule']:.1f}%")
+    col2.metric("ML Model", f"{brk_main['ml']:.1f}%")
+    col3.metric("Smart Money", f"{brk_main['smart']:.1f}%")
+    col4.metric("Macro", sig_main['macro_status'], delta=f"{brk_main['macro']:.1f}%")
+    col5.metric("Momentum Reward", f"{brk_main['reward']:.1f}%")
+    st.caption(f"Penyesuaian: **Fundamental {fund_adj_main:+.1f}%** | **Regime ADX {regime_adj_main:+.1f}%** (tidak termasuk breakdown di atas)")
 
     with st.expander("Lihat Detail Komponen"):
         st.write("**Rule Engine:** Trend (Close>SMA20, SMA20>SMA50, MACD>Signal) + bonus RSI oversold + konfirmasi volume. RSI<30 & harga<SMA20 → di-blacklist (falling knife).")
@@ -1799,12 +1805,11 @@ with tab2:
             st.error("❌ NO TRADE")
 
         st.subheader("🧭 Multi Timeframe Confirmation")
-        mtf = get_multi_timeframe_trend(ticker)
         col1, col2, col3 = st.columns(3)
-        col1.metric("Daily", mtf["Daily"])
-        col2.metric("Weekly", mtf["Weekly"])
-        col3.metric("Monthly", mtf["Monthly"])
-        bull_count = list(mtf.values()).count("Bullish")
+        col1.metric("Daily", mtf_main["Daily"])
+        col2.metric("Weekly", mtf_main["Weekly"])
+        col3.metric("Monthly", mtf_main["Monthly"])
+        bull_count = list(mtf_main.values()).count("Bullish")
         if bull_count == 3:
             st.success("🚀 Strong Multi-Timeframe Bullish")
         elif bull_count == 2:
@@ -1813,8 +1818,8 @@ with tab2:
             st.warning("⚠️ Weak Trend")
 
         st.subheader("🏦 Smart Money Flow")
-        smart_score = signals['smart_score']
-        smart_status = signals['smart_status']
+        smart_score = sig_main['smart_score']
+        smart_status = sig_main['smart_status']
         col1, col2 = st.columns(2)
         col1.metric("Smart Money Score", f"{smart_score}/4")
         col2.metric("Status", smart_status)
@@ -1828,8 +1833,8 @@ with tab2:
             st.info("Sideways / Neutral")
 
         st.subheader("🌍 Macro Market Filter")
-        macro_status = signals['macro_status']
-        macro_score = signals['macro_score']
+        macro_status = sig_main['macro_status']
+        macro_score = sig_main['macro_score']
         col1, col2 = st.columns(2)
         col1.metric("Macro Condition", macro_status)
         col2.metric("Score", f"{macro_score}/3")
@@ -1841,14 +1846,14 @@ with tab2:
             st.info("Market Neutral")
 
         st.subheader("🔄 Sector Rotation")
-        best_sector = signals['best_sector']
+        best_sector = sig_main['best_sector']
         st.metric("Leading Sector", best_sector)
         _, sector_data = get_sector_rotation()
         for sector, val in sector_data.items():
             st.write(f"{sector}: {val:.2%}")
 
         st.subheader("🎯 Legacy Confidence (Secondary)")
-        confidence = signals['confidence']
+        confidence = sig_main['confidence']
         st.metric("Confidence Score", f"{confidence}%")
         if confidence >= 75:
             st.success("🚀 High Probability Trade")
