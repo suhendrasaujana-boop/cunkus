@@ -1893,12 +1893,15 @@ with tab4:
     with col_cap:
         capital = st.number_input("Modal (Rp)", min_value=0.0, value=100_000_000.0, step=10_000_000.0)
     with col_risk:
-        # PATCH 3: Integrasi rekomendasi AI
+        # PATCH 3 (FIXED): Integrasi rekomendasi AI menggunakan on_click callback
         ai_risk = st.session_state.get('_ai_risk_pct')
         ai_note = st.session_state.get('_ai_risk_note', '')
 
         if 'risk_pct_input_widget' not in st.session_state:
             st.session_state['risk_pct_input_widget'] = float(ai_risk) if ai_risk else 2.0
+
+        def _apply_ai_risk():
+            st.session_state['risk_pct_input_widget'] = float(st.session_state['_ai_risk_pct'])
 
         risk_percent = st.number_input(
             "Risiko per Trade (%)",
@@ -1909,9 +1912,12 @@ with tab4:
 
         if ai_risk:
             st.caption(f"🤖 AI: **{ai_risk:.2f}%** — {ai_note}")
-            if st.button("📥 Pakai Rekomendasi AI", key="use_ai_risk_btn", use_container_width=True):
-                st.session_state['risk_pct_input_widget'] = float(ai_risk)
-                st.rerun()
+            st.button(
+                "📥 Pakai Rekomendasi AI",
+                key="use_ai_risk_btn",
+                use_container_width=True,
+                on_click=_apply_ai_risk
+            )
         else:
             st.caption("🤖 Buka Tab **AI Signal** dulu untuk rekomendasi ukuran posisi otomatis.")
     with col_sl:
