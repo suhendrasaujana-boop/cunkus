@@ -341,7 +341,10 @@ def show_notification(message: str, type: str = "toast", icon: str = "ℹ️"):
         else:
             st.info(message)
 
+@st.cache_data(ttl=3600, show_spinner=False)
 def get_fundamental_details(ticker: str) -> Dict[str, Any]:
+    if not ticker or ticker.startswith("^"):
+        return {}
     try:
         obj = yf.Ticker(ticker)
         info = obj.info
@@ -360,6 +363,33 @@ def get_fundamental_details(ticker: str) -> Dict[str, Any]:
         }
     except Exception:
         return {}
+
+@st.cache_data(ttl=21600, show_spinner=False)
+def check_upcoming_corporate_event(ticker: str) -> Optional[str]:
+    if not ticker or not ticker.upper().endswith(".JK"):
+        return None
+    try:
+        cal = yf.Ticker(ticker).calendar
+        if not isinstance(cal, dict) or len(cal) == 0:
+            return None
+        today = date.today()
+        alerts = []
+        for key_label, label_id in [("Ex-Dividend Date", "Ex-Date Dividen"), ("Earnings Date", "Rilis Laporan Keuangan")]:
+            val = cal.get(key_label)
+            if val is None:
+                continue
+            target_dt = val[0] if isinstance(val, (list, tuple)) and len(val) > 0 else val
+            if hasattr(target_dt, "date"):
+                target_dt = target_dt.date()
+            if isinstance(target_dt, date):
+                diff_days = (target_dt - today).days
+                if 0 <= diff_days <= 7:
+                    alerts.append(f"{label_id} ({target_dt.strftime('%d %b %Y')}, {diff_days} hari lagi)")
+        if alerts:
+            return "⚠️ **Waspada Corporate Action:** Mendekati " + " & ".join(alerts) + " — perhatikan potensi volatilitas / dividend trap."
+        return None
+    except Exception:
+        return None
 
 def get_ticker_sector(ticker: str) -> Optional[str]:
     t_clean = ticker.replace(".JK", "").replace("^", "").upper()
@@ -959,7 +989,7 @@ def get_portfolio_current_prices(tickers: List[str]) -> Dict[str, Optional[float
 
 # ========== BACKTEST ==========
 def backtest_strategy(df, initial_capital=1000000, rsi_buy=35, rsi_sell=70,
-                      sma_period=20, commission=0.001):
+                      sma_period=20, buy_comm=0.0015, sell_comm=0.0025):
     if df.empty or len(df) < 50:
         return None
     df = df.copy()
@@ -980,27 +1010,27 @@ def backtest_strategy(df, initial_capital=1000000, rsi_buy=35, rsi_sell=70,
     for i in range(1, len(df)):
         price = df['Close'].iloc[i]
         if df['buy_signal'].iloc[i] and position == 0:
-            shares_bought = cash / (price * (1 + commission))
+            shares_bought = cash / (price * (1 + buy_comm))
             pending_entry = (price, shares_bought, cash)
             position = shares_bought
             cash = 0
             trades.append(('BUY', df.index[i], price))
         elif df['sell_signal'].iloc[i] and position > 0:
-            proceeds = position * price * (1 - commission)
+            proceeds = position * price * (1 - sell_comm)
             if pending_entry is not None:
                 realized_pnls.append(proceeds - pending_entry[2])
                 pending_entry = None
             cash = proceeds
             position = 0
             trades.append(('SELL', df.index[i], price))
-        pos_value = position * price * (1 - commission) if position > 0 else 0
+        pos_value = position * price * (1 - sell_comm) if position > 0 else 0
         total_value = cash + pos_value
         equity_curve.append(total_value)
         equity_dates.append(df.index[i])
 
     if position > 0:
         final_price = df['Close'].iloc[-1]
-        proceeds = position * final_price * (1 - commission)
+        proceeds = position * final_price * (1 - sell_comm)
         if pending_entry is not None:
             realized_pnls.append(proceeds - pending_entry[2])
             pending_entry = None
@@ -1400,6 +1430,19 @@ st.markdown(f"""
 
 st.markdown("---")
 
+# ========== HITUNG SEKALI UNTUK TAB 0 & TAB 2 ==========
+raw_ens_main, brk_main = ensemble_ai_score(data, volume, ticker)
+sig_main = get_all_signals(data, volume, ticker)
+fund_adj_main, fund_msg_main = evaluate_fundamental_adjustment(get_fundamental_summary(ticker))
+reg_main = detect_market_regime(data)
+score_main = float(np.clip(raw_ens_main + fund_adj_main + reg_main["adj"], 0, 100))
+dyn_risk_main, sizing_note_main = get_dynamic_risk_pct(score_main, sig_main['macro_status'], MAX_RISK_PCT_WARNING)
+corp_event_msg = check_upcoming_corporate_event(ticker)
+
+st.session_state['_ai_risk_pct'] = float(dyn_risk_main)
+st.session_state['_ai_risk_note'] = sizing_note_main
+st.session_state['_ai_final_score'] = float(score_main)
+
 # ========== TABS ==========
 tab0, tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8, tab9 = st.tabs([
     "🎯 Keputusan", "📈 Grafik", "🤖 AI Signal", "🔍 Scanner", "📁 Portfolio",
@@ -1409,18 +1452,16 @@ tab0, tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8, tab9 = st.tabs([
 # ========== TAB 0: KEPUTUSAN FINAL (ALL-IN-ONE) ==========
 with tab0:
     st.header(f"🎯 Ringkasan Keputusan Final — {ticker}")
+    
+    if corp_event_msg:
+        st.warning(corp_event_msg)
 
-    raw_ens_0, brk_0 = ensemble_ai_score(data, volume, ticker)
-    sig_0 = get_all_signals(data, volume, ticker)
-    fund_adj_0, fund_msg_0 = evaluate_fundamental_adjustment(get_fundamental_summary(ticker))
-    reg_0 = detect_market_regime(data)
-    score_0 = float(np.clip(raw_ens_0 + fund_adj_0 + reg_0["adj"], 0, 100))
-    dyn_risk_0, sizing_note_0 = get_dynamic_risk_pct(score_0, sig_0['macro_status'], MAX_RISK_PCT_WARNING)
-
-    # Sinkronkan ke session_state untuk Tab Portfolio
-    st.session_state['_ai_risk_pct'] = float(dyn_risk_0)
-    st.session_state['_ai_risk_note'] = sizing_note_0
-    st.session_state['_ai_final_score'] = float(score_0)
+    score_0 = score_main
+    fund_adj_0 = fund_adj_main
+    reg_0 = reg_main
+    sig_0 = sig_main
+    sizing_note_0 = sizing_note_main
+    brk_0 = brk_main
 
     c_v1, c_v2, c_v3 = st.columns([1.2, 1.2, 1.6])
     with c_v1:
@@ -1437,7 +1478,7 @@ with tab0:
         else:
             st.error("🔻 **KEPUTUSAN: AVOID / SELL** — Tren lemah atau berisiko tinggi.")
 
-    st.caption(f"{fund_msg_0} | {reg_0['desc']}")
+    st.caption(f"{fund_msg_main} | {reg_0['desc']}")
 
     st.subheader("📋 Rencana Harga Order (Fraksi BEI)")
     p_now = safe_last(data['Close'])
@@ -1467,7 +1508,7 @@ with tab0:
     with ck2:
         st.info(f"🤖 **Alokasi Risiko AI:** {sizing_note_0}")
         if risk_per_share_0 > 0 and entry_0 > 0:
-            max_loss_rp = modal_quick * (dyn_risk_0 / 100.0)
+            max_loss_rp = modal_quick * (dyn_risk_main / 100.0)
             rec_shares = int(max_loss_rp / risk_per_share_0)
             rec_lots = rec_shares // 100
             total_buy_rp = rec_lots * 100 * entry_0
@@ -1539,15 +1580,17 @@ with tab2:
             f"Sinyal ML dan Smart Money mungkin kurang akurat."
         )
 
-    raw_ensemble_score, breakdown = ensemble_ai_score(data, volume, ticker)
-    signals = get_all_signals(data, volume, ticker)
-
-    fund_adj, fund_msg = evaluate_fundamental_adjustment(get_fundamental_summary(ticker))
-    regime_info = detect_market_regime(data)
+    raw_ensemble_score = raw_ens_main
+    breakdown = brk_main
+    signals = sig_main
+    fund_adj = fund_adj_main
+    fund_msg = fund_msg_main
+    regime_info = reg_main
     regime_adj = regime_info["adj"]
-
-    final_score = float(np.clip(raw_ensemble_score + fund_adj + regime_adj, 0, 100))
+    final_score = score_main
     total_adj = fund_adj + regime_adj
+    dyn_risk_pct = dyn_risk_main
+    sizing_note = sizing_note_main
 
     st.header("🎯 PRIMARY DECISION (Ensemble + Fundamental + Regime)")
     st.metric("Final AI Score", f"{final_score:.1f}%",
@@ -1579,15 +1622,7 @@ with tab2:
         for r in xai_reasons:
             st.markdown(r)
 
-    dyn_risk_pct, sizing_note = get_dynamic_risk_pct(
-        final_score, signals['macro_status'], MAX_RISK_PCT_WARNING
-    )
     st.success(f"⚖️ **Rekomendasi Ukuran Posisi AI:** {sizing_note}")
-
-    # PATCH 2: Simpan ke session_state agar Tab 4 bisa akses
-    st.session_state['_ai_risk_pct'] = float(dyn_risk_pct)
-    st.session_state['_ai_risk_note'] = sizing_note
-    st.session_state['_ai_final_score'] = float(final_score)
 
     st.subheader("🧩 Ensemble Breakdown")
     col1, col2, col3, col4, col5 = st.columns(5)
@@ -1907,16 +1942,16 @@ with tab4:
         with col_t3:
             entry_price = st.number_input("Harga Entry", min_value=0.0, step=10.0)
         with col_t4:
-            shares = st.number_input("Jumlah Saham", min_value=1, step=100)
+            lots_entry = st.number_input("Jumlah Lot (1 Lot = 100 lbr)", min_value=1, step=1)
         if st.button("Simpan Posisi"):
-            if ticker_entry and entry_price > 0 and shares > 0:
+            if ticker_entry and entry_price > 0 and lots_entry > 0:
                 st.session_state.portfolio.append({
                     'ticker': fix_ticker(ticker_entry),
                     'entry_date': entry_date.strftime('%Y-%m-%d'),
                     'entry_price': entry_price,
-                    'shares': shares
+                    'shares': int(lots_entry * 100)
                 })
-                st.success("Posisi ditambahkan!")
+                st.success(f"Posisi {lots_entry} Lot ({lots_entry * 100:,} lembar) ditambahkan!")
                 st.rerun()
             else:
                 st.error("Isi semua field dengan benar.")
@@ -2105,12 +2140,15 @@ with tab5:
         rsi_sell = st.slider("RSI Sell Threshold", min_value=60, max_value=85, value=70, step=1)
     with col3:
         sma_period = st.slider("SMA Period", min_value=10, max_value=50, value=20, step=5)
-    commission = st.checkbox("Include Commission (0.1% per trade)", value=True,
-                             help="Disarankan aktifkan untuk hasil backtest yang realistis.")
-    commission_rate = 0.001 if commission else 0
+    
+    commission = st.checkbox("Include Fee Broker BEI (0.15% Beli / 0.25% Jual)", value=True,
+                             help="Sesuai standar rata-rata fee transaksi sekuritas Indonesia termasuk pajak jual.")
+    b_comm = 0.0015 if commission else 0.0
+    s_comm = 0.0025 if commission else 0.0
+
     with st.spinner("Menjalankan backtest..."):
         bt_result = backtest_strategy(data, rsi_buy=rsi_buy, rsi_sell=rsi_sell,
-                                      sma_period=sma_period, commission=commission_rate)
+                                      sma_period=sma_period, buy_comm=b_comm, sell_comm=s_comm)
     if bt_result:
         col_ret, col_trades, col_bh = st.columns(3)
         col_ret.metric("Total Return", f"{bt_result['total_return']:.2f}%")
