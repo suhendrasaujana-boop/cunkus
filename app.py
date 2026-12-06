@@ -62,7 +62,7 @@ try:
 except ImportError:
     SKLEARN_AVAILABLE = False
 
-# ========== KONSTANTA (tanpa st.* call; st.info pindah ke sidebar) ==========
+# ========== KONSTANTA ==========
 if IS_CLOUD:
     DATA_PERIOD = "6mo"
     MAX_CHART_POINTS = 150
@@ -283,10 +283,6 @@ def get_ticker_sector(ticker: str) -> Optional[str]:
     return None
 
 # ========== LOAD DATA (FIX ATR: periode per timeframe) ==========
-# Alasan: ATR(14) & RSI(14) butuh ≥14 bar; SMA50 butuh 50 bar.
-# - 1d  : DATA_PERIOD (6mo Cloud / 2y local) — sudah cukup banyak
-# - 1wk : 2y (~104 bar) — aman untuk ATR14, RSI14, SMA50, dan multi-TF trend
-# - 1mo : 2y (~24 bar) — cukup untuk ATR14 & RSI14 (SMA50 pakai min_periods=1)
 def _period_for_timeframe(timeframe: str) -> str:
     if timeframe == "1mo":
         return "2y"
@@ -300,7 +296,6 @@ def load_data(ticker: str, timeframe: str) -> pd.DataFrame:
     try:
         df = yf.download(ticker, period=fetch_period, interval=timeframe,
                          progress=False, auto_adjust=False)
-        # Fallback: kalau kosong, coba periode lebih pendek
         if df.empty:
             fallback = "1y" if timeframe == "1mo" else ("6mo" if timeframe == "1wk" else "3mo")
             df = yf.download(ticker, period=fallback, interval=timeframe,
@@ -405,10 +400,7 @@ def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
         df['BB_middle'] = np.nan
         df['BB_lower'] = np.nan
 
-    # ===== ATR (Average True Range) — defensive fix =====
-    # Gunakan salinan yang di-ffill/bfill HANYA untuk input ATR,
-    # agar ATR tidak all-NaN jika ada bar dengan OHLC NaN (halt/suspensi).
-    # df['High'], df['Low'], df['Close'] ASLI tidak diubah.
+    # ===== ATR =====
     try:
         if len(df) >= 14 and 'High' in df.columns and 'Low' in df.columns:
             high_clean = df['High'].ffill().bfill()
@@ -431,8 +423,6 @@ def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
 
     if 'RSI' in df.columns:
         df['RSI'] = df['RSI'].fillna(50)
-    # Catatan: ATR TIDAK di-fillna(0) agar bisa dideteksi sebagai "belum tersedia"
-    # (ditampilkan "N/A" di UI). Fill hanya untuk indikator lain.
     for col in ['MACD', 'MACD_signal', 'AD', 'CMF', 'Volume_MA',
                 'BB_upper', 'BB_middle', 'BB_lower']:
         if col in df.columns:
@@ -484,13 +474,8 @@ def momentum_reward_score(df: pd.DataFrame, lookback: int = 20) -> float:
     magnitude_norm = float(1.0 / (1.0 + np.exp(-magnitude)))
     return float(0.5 * freq + 0.5 * magnitude_norm)
 
-# ========== MACHINE LEARNING: FEATURE ENGINEERING TERSTANDAR (FIX #3) ==========
+# ========== MACHINE LEARNING: FEATURE ENGINEERING TERSTANDAR ==========
 def extract_standardized_features(df: pd.DataFrame, volume: pd.Series) -> pd.DataFrame:
-    """
-    Ekstraksi fitur ML dalam bentuk RASIO/RETURN (bukan nominal harga mentah).
-    Menghilangkan bias skala lintas saham (UNTR puluhan ribu vs saham ratusan rupiah).
-    Nama kolom seragam untuk per-ticker ML & global ML.
-    """
     if df is None or df.empty:
         return pd.DataFrame()
     features = pd.DataFrame(index=df.index)
@@ -579,8 +564,7 @@ def ml_prediction_score(df: pd.DataFrame, volume: pd.Series, ticker: str, forwar
 # ========== MULTI-TICKER GLOBAL ML (LEGACY HELPER, tetap dipertahankan) ==========
 @st.cache_data(ttl=3600, max_entries=2)
 def build_multi_ticker_dataset(tickers: List[str], period: str = "2y"):
-    """Legacy helper — tetap dipertahankan untuk kompatibilitas.
-    train_global_model versi baru tidak lagi memakai fungsi ini."""
+    """Legacy helper — tetap dipertahankan untuk kompatibilitas."""
     all_dfs = []
     for t in tickers:
         try:
@@ -610,10 +594,6 @@ def build_multi_ticker_dataset(tickers: List[str], period: str = "2y"):
     return pd.concat(all_dfs, ignore_index=True)
 
 def train_global_model(tickers: List[str]):
-    """
-    Training global ML dengan fitur TERSTANDAR (rasio).
-    Nama kolom konsisten dengan get_global_ml_probability.
-    """
     if not SKLEARN_AVAILABLE:
         return None, []
     all_X, all_y = [], []
@@ -815,7 +795,7 @@ def get_portfolio_current_prices(tickers: List[str]) -> Dict[str, Optional[float
         st.error(f"Error fetching portfolio prices: {e}")
         return {t: None for t in tickers}
 
-# ========== BACKTEST (dengan equity_dates sejajar) ==========
+# ========== BACKTEST ==========
 def backtest_strategy(df, initial_capital=1000000, rsi_buy=35, rsi_sell=70,
                       sma_period=20, commission=0.001):
     if df.empty or len(df) < 50:
@@ -1205,7 +1185,6 @@ prev_close = data['Close'].iloc[-2] if len(data) > 1 else last_close
 change = last_close - prev_close
 change_pct = (change / prev_close) * 100 if prev_close != 0 else 0
 
-# FIX ATR Display: tampilkan "N/A" jika ATR belum tersedia (data < 14 bar atau error)
 if 'ATR' in data.columns and len(data) > 0 and pd.notna(data['ATR'].iloc[-1]) and data['ATR'].iloc[-1] > 0:
     atr_display = float(data['ATR'].iloc[-1])
     atr_display_str = f"{atr_display:.2f}"
@@ -1339,7 +1318,6 @@ with tab2:
     st.subheader("🔎 Konfirmasi Sekunder (bukan rekomendasi utama)")
     st.caption("Panel di bawah ini adalah konfirmasi tambahan. Gunakan **PRIMARY DECISION** di atas sebagai rekomendasi utama. Klik untuk membuka.")
 
-    # ===== FIX #4 UX: Skor sekunder dibungkus expander =====
     with st.expander("🔎 Lihat Analisis & Skor Sekunder", expanded=False):
         st.subheader("📊 Probability Engine (Rule-based)")
         bull = bear = 0
@@ -1415,7 +1393,7 @@ with tab2:
         resistance = safe_last(data['resistance'], price * 1.05)
         entry = (support + price) / 2
 
-        atr_val = atr_display  # pakai nilai yang sudah divalidasi (0 jika N/A)
+        atr_val = atr_display
         if atr_val > 0:
             sl_atr = entry - ATR_STOP_MULT * atr_val
             if 0 < sl_atr < entry:
@@ -1547,24 +1525,66 @@ with tab2:
         else:
             st.error("🔻 AVOID")
 
-# ========== TAB 3: SCANNER ==========
+# ========== TAB 3: SCANNER (FLEXIBLE: PRESET + CUSTOM) ==========
 with tab3:
-    st.subheader("🔥 SUPER FAST IHSG SCANNER (15 Blue Chip)")
-    if st.button("🔍 Scan Sekarang", use_container_width=True, type="primary"):
-        with st.spinner("Memindai 15 saham..."):
-            scan_df = scan_market_fast(IHSG_BLUE_CHIPS)
-            st.session_state.scan_result = scan_df
-    if 'scan_result' in st.session_state and not st.session_state.scan_result.empty:
-        scan_df = st.session_state.scan_result
-        st.dataframe(scan_df.sort_values("Score", ascending=False), use_container_width=True)
-        st.subheader("🚀 TOP 5 BUY")
-        top5 = scan_df.sort_values("Score", ascending=False).head(5)
-        if not top5.empty:
-            st.table(top5)
+    st.subheader("🔥 SUPER FAST MARKET SCANNER")
+
+    WATCHLIST_PRESETS = {
+        "MSCI & Big Caps (Top Likuid)": [
+            "BBCA.JK", "BBRI.JK", "BMRI.JK", "BBNI.JK", "TLKM.JK",
+            "ASII.JK", "AMMN.JK", "BREN.JK", "TPIA.JK", "ADRO.JK",
+            "UNTR.JK", "ICBP.JK", "INDF.JK", "KLBF.JK", "PGAS.JK"
+        ],
+        "Perbankan & Keuangan": [
+            "BBCA.JK", "BBRI.JK", "BMRI.JK", "BBNI.JK", "BRIS.JK",
+            "BBTN.JK", "BDMN.JK", "NISP.JK", "BNGA.JK", "ARTO.JK"
+        ],
+        "Tambang, Energi & Komoditas": [
+            "ADRO.JK", "PTBA.JK", "ITMG.JK", "ANTM.JK", "MDKA.JK",
+            "INCO.JK", "AMMN.JK", "MEDC.JK", "PGAS.JK", "UNTR.JK"
+        ],
+        "Consumer & Telco": [
+            "ICBP.JK", "INDF.JK", "UNVR.JK", "KLBF.JK", "MYOR.JK",
+            "TLKM.JK", "EXCL.JK", "ISAT.JK", "CPIN.JK", "JPFA.JK"
+        ],
+        "IHSG Blue Chips (Legacy)": IHSG_BLUE_CHIPS,
+        "Custom (Ketik Sendiri)": []
+    }
+
+    col_w1, col_w2 = st.columns([1, 2])
+    with col_w1:
+        selected_preset = st.selectbox("Pilih Daftar Saham", list(WATCHLIST_PRESETS.keys()))
+    with col_w2:
+        if selected_preset == "Custom (Ketik Sendiri)":
+            custom_input = st.text_input(
+                "Masukkan kode saham (pisahkan dengan koma)",
+                value="BBCA, BBRI, BMRI, BBNI, AMMN, BREN, ADRO, ANTM",
+                help="Ketik kode tanpa .JK (otomatis ditambah). Contoh: BBCA, BBRI, TLKM"
+            )
+            scan_tickers = [fix_ticker(t) for t in custom_input.split(",") if t.strip()]
         else:
-            st.info("Tidak ada saham dengan score > 0")
-    else:
-        st.info("Klik tombol 'Scan Sekarang' untuk memindai saham")
+            scan_tickers = WATCHLIST_PRESETS[selected_preset]
+            st.text_input(
+                "Daftar emiten yang akan dipindai",
+                value=", ".join([t.replace(".JK", "") for t in scan_tickers]),
+                disabled=True,
+                key=f"preset_preview_{selected_preset}"
+            )
+
+    if st.button("🚀 Scan Sekarang", type="primary", use_container_width=True):
+        if not scan_tickers:
+            st.warning("Daftar saham kosong. Masukkan minimal 1 kode saham.")
+        else:
+            with st.spinner(f"Memindai {len(scan_tickers)} saham..."):
+                scan_df = scan_market_fast(scan_tickers)
+            if not scan_df.empty:
+                st.dataframe(scan_df.sort_values(by=["Score", "RSI"], ascending=[False, True]),
+                             use_container_width=True, hide_index=True)
+                st.subheader("🎯 TOP 5 BUY")
+                top5 = scan_df.sort_values(by=["Score", "RSI"], ascending=[False, True]).head(5)
+                st.dataframe(top5, use_container_width=True, hide_index=True)
+            else:
+                st.warning("Tidak ada data yang berhasil ditarik. Coba ulangi beberapa saat lagi.")
 
 # ========== TAB 4: PORTFOLIO (dengan CSV Export/Import) ==========
 with tab4:
@@ -1624,7 +1644,6 @@ with tab4:
     else:
         st.info("Belum ada posisi. Gunakan form di atas untuk menambahkan.")
 
-    # FIX #4 UX: Import CSV portfolio (selalu tampil)
     uploaded_port = st.file_uploader("📂 Muat Portfolio dari CSV", type=["csv"], key="portfolio_upload")
     if uploaded_port is not None:
         try:
@@ -1641,7 +1660,7 @@ with tab4:
 
     st.divider()
     st.subheader("📐 Position Sizing Calculator")
-    atr_for_sl = atr_display  # 0 jika N/A
+    atr_for_sl = atr_display
     atr_sl_default = (last_close - ATR_STOP_MULT * atr_for_sl) if (atr_for_sl > 0 and last_close > ATR_STOP_MULT * atr_for_sl) else (last_close * 0.97 if last_close else 0.0)
 
     col_cap, col_risk, col_sl = st.columns(3)
