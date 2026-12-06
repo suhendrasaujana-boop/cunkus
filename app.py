@@ -171,6 +171,35 @@ def fix_ticker(ticker: str) -> str:
         return ticker
     return ticker + '.JK'
 
+# ========== FRAKSI HARGA BEI (round_idx_tick) ==========
+def round_idx_tick(price: float, ticker: str = "", mode: str = "nearest") -> float:
+    """
+    Membulatkan harga sesuai fraksi harga resmi BEI (khusus saham .JK).
+    mode: 'nearest' (terdekat), 'floor' (bulat ke bawah untuk Stop Loss), 'ceil' (bulat ke atas).
+    """
+    if price is None or pd.isna(price) or price <= 0:
+        return 0.0
+    # Hanya terapkan fraksi BEI untuk saham Indonesia (.JK), abaikan indeks (^JKSE) atau saham luar
+    if ticker and not ticker.upper().endswith(".JK"):
+        return round(float(price), 2)
+
+    if price < 200:
+        tick = 1
+    elif price < 500:
+        tick = 2
+    elif price < 2000:
+        tick = 5
+    elif price < 5000:
+        tick = 10
+    else:
+        tick = 25
+
+    if mode == "floor":
+        return float(np.floor(price / tick) * tick)
+    elif mode == "ceil":
+        return float(np.ceil(price / tick) * tick)
+    return float(round(price / tick) * tick)
+
 # ========== BREAKOUT CONFIRMATION ==========
 def is_confirmed_breakout(df: pd.DataFrame,
                           atr_mult: float = BREAKOUT_ATR_MULT,
@@ -400,7 +429,6 @@ def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
         df['BB_middle'] = np.nan
         df['BB_lower'] = np.nan
 
-    # ===== ATR =====
     try:
         if len(df) >= 14 and 'High' in df.columns and 'Low' in df.columns:
             high_clean = df['High'].ffill().bfill()
@@ -561,10 +589,9 @@ def ml_prediction_score(df: pd.DataFrame, volume: pd.Series, ticker: str, forwar
     st.session_state[cache_key] = {'sig': sig, 'prob': prob}
     return prob
 
-# ========== MULTI-TICKER GLOBAL ML (LEGACY HELPER, tetap dipertahankan) ==========
+# ========== MULTI-TICKER GLOBAL ML (LEGACY HELPER) ==========
 @st.cache_data(ttl=3600, max_entries=2)
 def build_multi_ticker_dataset(tickers: List[str], period: str = "2y"):
-    """Legacy helper — tetap dipertahankan untuk kompatibilitas."""
     all_dfs = []
     for t in tickers:
         try:
@@ -1391,22 +1418,25 @@ with tab2:
         price = safe_last(data['Close'])
         support = safe_last(data['support'], price * 0.95)
         resistance = safe_last(data['resistance'], price * 1.05)
-        entry = (support + price) / 2
+        # FIX FRAKSI BEI: Entry dibulatkan ke tick terdekat
+        entry = round_idx_tick((support + price) / 2, ticker, mode="nearest")
 
         atr_val = atr_display
         if atr_val > 0:
             sl_atr = entry - ATR_STOP_MULT * atr_val
             if 0 < sl_atr < entry:
-                stoploss = sl_atr
+                # FIX FRAKSI BEI: Stop Loss dibulatkan ke bawah
+                stoploss = round_idx_tick(sl_atr, ticker, mode="floor")
                 sl_method = f"ATR-based (Entry − {ATR_STOP_MULT:.0f}×ATR)"
             else:
-                stoploss = support * 0.97
+                stoploss = round_idx_tick(support * 0.97, ticker, mode="floor")
                 sl_method = "Fallback support-based (SL ATR tidak valid)"
         else:
-            stoploss = support * 0.97
+            stoploss = round_idx_tick(support * 0.97, ticker, mode="floor")
             sl_method = "Fallback support-based (ATR tidak tersedia)"
 
-        target1 = resistance
+        # FIX FRAKSI BEI: Target 1 dibulatkan ke bawah
+        target1 = round_idx_tick(resistance, ticker, mode="floor")
         risk_amount = entry - stoploss
         reward = target1 - entry
         rr = reward / risk_amount if risk_amount > 0 else 0
@@ -1661,7 +1691,11 @@ with tab4:
     st.divider()
     st.subheader("📐 Position Sizing Calculator")
     atr_for_sl = atr_display
-    atr_sl_default = (last_close - ATR_STOP_MULT * atr_for_sl) if (atr_for_sl > 0 and last_close > ATR_STOP_MULT * atr_for_sl) else (last_close * 0.97 if last_close else 0.0)
+    # FIX FRAKSI BEI: default SL dibulatkan ke bawah (konsisten dengan Tab 2)
+    if atr_for_sl > 0 and last_close > ATR_STOP_MULT * atr_for_sl:
+        atr_sl_default = round_idx_tick(last_close - ATR_STOP_MULT * atr_for_sl, ticker, mode="floor")
+    else:
+        atr_sl_default = round_idx_tick(last_close * 0.97, ticker, mode="floor") if last_close else 0.0
 
     col_cap, col_risk, col_sl = st.columns(3)
     with col_cap:
@@ -1675,7 +1709,7 @@ with tab4:
         if use_atr_sl and atr_for_sl > 0:
             stoploss_price = st.number_input("Stop Loss (Rp)", min_value=0.0,
                                              value=float(atr_sl_default), key="sl_atr_input")
-            st.caption(f"ATR(14) = {atr_for_sl:.2f} → SL = {last_close:.2f} − {ATR_STOP_MULT:.0f}×{atr_for_sl:.2f} = {atr_sl_default:.2f}")
+            st.caption(f"ATR(14) = {atr_for_sl:.2f} → SL = {last_close:.2f} − {ATR_STOP_MULT:.0f}×{atr_for_sl:.2f} = {atr_sl_default:.2f} (fraksi BEI)")
         else:
             stoploss_price = st.number_input("Stop Loss (Rp)", min_value=0.0,
                                              value=float(last_close * 0.97) if last_close else 0.0,
@@ -1878,6 +1912,7 @@ with tab6:
         **Risk Reward Ratio**: Target/risk > 2 = good setup  
         **ATR-based Stop Loss**: SL = Entry − 2×ATR (menyesuaikan volatilitas saham).  
         **Confirmed Breakout**: Harga close > resistance + max(0.5% × resistance, 0.5×ATR). Menghindari fake breakout.  
+        **Fraksi Harga BEI**: Rp 1 (<200), Rp 2 (200-500), Rp 5 (500-2000), Rp 10 (2000-5000), Rp 25 (≥5000). Entry → terdekat, SL & Target → floor.  
         **Max Drawdown (MDD)**: Penurunan terbesar dari puncak ekuitas. Semakin kecil, semakin baik.  
         **Profit Factor**: Total profit / total loss. >1 = profitable.  
         **Win Rate**: Persentase transaksi profit.  
