@@ -67,15 +67,6 @@ BREAKOUT_MIN_PCT = 0.005
 ATR_STOP_MULT = 2.0
 MAX_RISK_PCT_WARNING = 2.0
 
-# ========== HELPER: TIMEFRAME-AWARE LOOKBACK & FORWARD ==========
-def get_lookback_window(timeframe: str) -> int:
-    """Lookback dinamis support/resistance agar relevan di tiap timeframe."""
-    return {"1d": 20, "1wk": 12, "1mo": 6}.get(timeframe, 20)
-
-def get_forward_days(timeframe: str) -> int:
-    """Forward horizon ML (~1 bulan ke depan) konsisten antar timeframe."""
-    return {"1d": 5, "1wk": 4, "1mo": 1}.get(timeframe, 5)
-
 SECTOR_MAP = {
     "Bank": ["BBRI", "BMRI", "BBCA"],
     "Mining": ["ADRO", "ITMG", "ANTM", "MDKA"],
@@ -85,6 +76,15 @@ SECTOR_MAP = {
     "Cement": ["SMGR"],
     "Energy": ["UNTR"],
 }
+
+# ========== HELPER: TIMEFRAME-AWARE LOOKBACK & FORWARD ==========
+def get_lookback_window(timeframe: str) -> int:
+    """Lookback dinamis support/resistance agar relevan di tiap timeframe."""
+    return {"1d": 20, "1wk": 12, "1mo": 6}.get(timeframe, 20)
+
+def get_forward_days(timeframe: str) -> int:
+    """Forward horizon ML (~1 bulan ke depan) konsisten antar timeframe."""
+    return {"1d": 5, "1wk": 4, "1mo": 1}.get(timeframe, 5)
 
 # ========== SESSION STATE ==========
 if 'last_resistance' not in st.session_state:
@@ -115,7 +115,6 @@ def safe_last(series, default=0.0):
     if isinstance(series, pd.DataFrame):
         if series.empty:
             return default
-        # FIX: DataFrame multi-kolom → ambil kolom pertama
         if series.shape[1] > 1:
             series = series.iloc[:, 0]
         else:
@@ -507,21 +506,41 @@ def _period_for_timeframe(timeframe: str) -> str:
 def load_data(ticker: str, timeframe: str) -> pd.DataFrame:
     fetch_period = _period_for_timeframe(timeframe)
     try:
-        df = yf.download(ticker, period=fetch_period, interval=timeframe,
+        # FIX MUTLAK: Selalu tarik data harian (1d) agar terhindar dari bug data mingguan/bulanan Yahoo
+        df = yf.download(ticker, period=fetch_period, interval="1d",
                          progress=False, auto_adjust=False)
-        if df.empty:
-            fallback = "1y" if timeframe == "1mo" else ("6mo" if timeframe == "1wk" else "3mo")
-            df = yf.download(ticker, period=fallback, interval=timeframe,
-                             progress=False, auto_adjust=False)
+        
         if df.empty or len(df) < 2:
             return pd.DataFrame()
+            
         if isinstance(df.columns, pd.MultiIndex):
             df.columns = df.columns.get_level_values(0)
+            
+        if 'Volume' not in df.columns:
+            df['Volume'] = 0
+            
+        df.index = pd.to_datetime(df.index)
+        
+        # Konversi data harian menjadi mingguan/bulanan (RESAMPLE)
+        if timeframe == "1wk":
+            df = df.resample('W-FRI').agg({
+                'Open': 'first', 'High': 'max', 'Low': 'min', 
+                'Close': 'last', 'Volume': 'sum'
+            }).dropna()
+        elif timeframe == "1mo":
+            df = df.resample('ME').agg({
+                'Open': 'first', 'High': 'max', 'Low': 'min', 
+                'Close': 'last', 'Volume': 'sum'
+            }).dropna()
+            
         if len(df) > MAX_CHART_POINTS * 2:
             df = df.tail(MAX_CHART_POINTS * 2)
+            
         df = df.dropna(how='all')
+        
         if 'Volume' in df.columns:
             df['Volume'] = df['Volume'].fillna(0)
+            
         return df
     except Exception as e:
         st.error(f"Error loading data for {ticker}: {e}")
@@ -740,7 +759,6 @@ def create_labels(df: pd.DataFrame, forward_days: int = 5) -> pd.Series:
     return label
 
 def train_ml_model(features: pd.DataFrame, labels: pd.Series):
-    # FIX: blok 'probe' yang boros komputasi dihapus
     if not SKLEARN_AVAILABLE or len(features) < 50:
         return None
     try:
@@ -964,7 +982,6 @@ def get_sector_rotation():
 
 @st.cache_data(ttl=120, show_spinner=False)
 def get_portfolio_current_prices(tickers: List[str]) -> Dict[str, Optional[float]]:
-    # FIX: pakai yf.download batch (lebih cepat & tidak deprecated)
     if not tickers:
         return {}
     try:
