@@ -220,7 +220,7 @@ def round_idx_tick(price: float, ticker: str = "", mode: str = "nearest") -> flo
         return float(np.ceil(price / tick) * tick)
     return float(round(price / tick) * tick)
 
-# ========== FUNDAMENTAL SUMMARY & DETAILS (TERPADU) ==========
+# ========== FUNDAMENTAL SUMMARY & DETAILS ==========
 @st.cache_data(ttl=3600, show_spinner=False)
 def get_fundamental_details(ticker: str) -> Dict[str, Any]:
     if not ticker or ticker.startswith("^"):
@@ -283,7 +283,7 @@ def evaluate_fundamental_adjustment(fund: Dict[str, Any]) -> Tuple[float, str]:
 
 return 0.0, f"✅ Valuasi tinggi (PBV {pbv:.2f}x) tapi ROE {roe:.2f}% sehat — dianggap wajar (growth)."
 if per is not None and 0 < per <= 15.0 and pbv is not None and 0 < pbv <= 2.0:
-return 5.0, "✅ Fundamental Sehat & Murah (PER ≤ 15, PBV ≤ 2), skor ditambah 5%."
+return 5.0, "✅ Fundamental Sehat & Murah (PER <= 15, PBV <= 2), skor ditambah 5%."
 return 0.0, "✅ Fundamental Netral / Wajar."
 
 ========== BREAKOUT & NOTIFIKASI ==========
@@ -347,7 +347,7 @@ cal = yf.Ticker(ticker).calendar
 if isinstance(cal, pd.DataFrame):
 if cal.empty:
 return None
-cal = cal.iloc[0].to_dict()
+cal = cal.iloc[:, 0].to_dict()
 if not isinstance(cal, dict) or len(cal) == 0:
 return None
 today = date.today()
@@ -547,10 +547,9 @@ sma20_last = safe_last(df['SMA20'])
 sma50_last = safe_last(df['SMA50'])
 rsi_last = safe_last(df['RSI'], 50.0)
 sm = analyze_smart_money(df)
-avg_val_m = (close_last * safe_last(df['Volume_MA'])) / 1e9  # dalam Miliar Rp
-# Skor Komposit Scanner (0 - 100)
+avg_val_m = (close_last * safe_last(df['Volume_MA'])) / 1e9
 trend_pts = (20 if close_last > sma20_last else 0) + (15 if sma20_last > sma50_last else 0)
-sm_pts = sm["norm_score"] * 30  # maksimal 30 poin
+sm_pts = sm["norm_score"] * 30
 mom_pts = 20 if (40 <= rsi_last <= 68) else (15 if rsi_last < 35 else 5)
 liq_pts = 15 if avg_val_m >= 5.0 else (10 if avg_val_m >= 1.0 else 0)
 total_scan_score = round(trend_pts + sm_pts + mom_pts + liq_pts, 1)
@@ -700,14 +699,12 @@ label = (future_return > 0).astype(int)
 label[future_return.isna()] = -1
 return label
 def train_validated_ml_model(features: pd.DataFrame, labels: pd.Series, forward_days: int = 5):
-"""Melatih model menggunakan TimeSeriesSplit untuk mencegah data leakage dan mengukur akurasi OOS."""
 if not SKLEARN_AVAILABLE or len(features) < 60 or labels.nunique() < 2:
 return None, None
 try:
 tscv = TimeSeriesSplit(n_splits=3)
 oos_preds, oos_true = [], []
 for train_idx, test_idx in tscv.split(features):
-# Terapkan embargo gap sebesar forward_days agar label train tidak bocor ke test
 if len(train_idx) <= forward_days + 15:
 continue
 clean_train_idx = train_idx[:-forward_days]
@@ -816,7 +813,6 @@ macro_status, _ = get_macro_signal()
 return {"Risk ON": 1.0, "Neutral": 0.5}.get(macro_status, 0.0)
 @st.cache_data(ttl=CACHE_TTL, max_entries=10)
 def get_sector_rotation():
-"""Mengunduh seluruh saham sektor dalam 1 batch request untuk kecepatan maksimal."""
 all_tickers = [f"{t}.JK" for stocks in SECTOR_MAP.values() for t in stocks]
 sector_perf = {}
 try:
@@ -1114,7 +1110,7 @@ if st.button("🔄 Refresh Data", use_container_width=True):
 st.cache_data.clear()
 st.session_state.global_ml_model = None
 for k in list(st.session_state.keys()):
-if k.startswith("ml_pred"):
+if k.startswith("_ml_pred"):
 del st.session_state[k]
 st.rerun()
 st.markdown("---")
@@ -1178,7 +1174,8 @@ st.title(f"📈 {ticker}")
 last_close = safe_last(data['Close'])
 last_high = safe_last(data['High'])
 last_low = safe_last(data['Low'])
-prev_close = data['Close'].iloc[-2] if len(data) > 1 else last_close
+prev_close = data['Close'].iloc[-2]
+if len(data) > 1 else last_close
 change = last_close - prev_close
 change_pct = (change / prev_close) * 100 if prev_close != 0 else 0
 if 'ATR' in data.columns and len(data) > 0 and pd.notna(data['ATR'].iloc[-1]) and data['ATR'].iloc[-1] > 0:
@@ -1253,7 +1250,7 @@ if avg_daily_val > 0 and avg_daily_val < 1_000_000_000:
 st.warning("⚠️ Saham kurang likuid (rata-rata nilai transaksi harian < Rp 1 Miliar).")
 if corp_event_msg:
 st.warning(corp_event_msg)
-c_v1, c_v2, c_v3 = st.columns([1.2, 1.2, 1.6])
+c_v1, c_v2, c_v3 = st.columns([1.1, 1.1, 1.8])
 with c_v1:
 st.metric("Skor Akhir AI", f"{score_main:.1f}%", delta=f"{total_adj_main:+.1f}% Fund/ADX")
 with c_v2:
@@ -1286,7 +1283,7 @@ cp2.metric("🛑 Batas Rugi (Stop Loss)", f"Rp {sl_0:,.0f}", delta=f"-{risk_per_
 cp3.metric("💰 Target Jual (TP 1)", f"Rp {tp_0:,.0f}", delta=f"+{max(0.0, tp_0 - entry_0):,.0f}/lbr")
 cp4.metric("⚖️ Risk : Reward", f"1 : {rr_0:.2f}", delta="Ideal (>1:2)" if rr_0 >= 2 else "Ketat (<1:2)")
 st.subheader("🧮 Hitung Jumlah Lot Aman (Otomatis)")
-ck1, ck2 = st.columns([1, 2])
+ck1, ck2 = st.columns([1.2, 1.8])
 with ck1:
 modal_quick = st.number_input("Masukkan Modal Anda (Rp)", min_value=100_000.0, value=10_000_000.0, step=1_000_000.0, key="quick_modal_tab0")
 with ck2:
@@ -1357,7 +1354,7 @@ st.line_chart(data['CMF'].tail(100))
 with col_atr:
 st.line_chart(data['ATR'].tail(100))
 
-========== TAB 2: AI SIGNAL (DIRAPIKAN & DILENGKAPI VALIDASI ML) ==========
+========== TAB 2: AI SIGNAL ==========
 
 with tab2:
 st.header("🤖 AI Ensemble Breakdown & Model Validation")
@@ -1371,7 +1368,7 @@ col5.metric("Momentum (10%)", f"{brk_main['reward']:.1f}%")
 st.caption(
 f"Skor Ensemble Dasar: {raw_ens_main:.1f}% | "
 f"Penyesuaian Fundamental: {fund_adj_main:+.1f}% | "
-f"Penyesuaian Rezim ADX: {regime_adj_main:+.1f}% → "
+f"Penyesuaian Rezim ADX: {regime_adj_main:+.1f}% -> "
 f"Skor Akhir: {score_main:.1f}%"
 )
 st.divider()
@@ -1429,7 +1426,7 @@ WATCHLIST_PRESETS = {
 "IHSG Blue Chips (Legacy)": IHSG_BLUE_CHIPS,
 "Custom (Ketik Sendiri)": []
 }
-col_w1, col_w2 = st.columns([1, 2])
+col_w1, col_w2 = st.columns([1.2, 1.8])
 with col_w1:
 selected_preset = st.selectbox("Pilih Daftar Saham", list(WATCHLIST_PRESETS.keys()))
 with col_w2:
@@ -1510,7 +1507,7 @@ portfolio_df.loc[mask_pos, 'pnl_pct'] = (
 st.dataframe(portfolio_df[['ticker', 'entry_date', 'Lot', 'shares', 'entry_price', 'current_price', 'unrealized_pnl', 'pnl_pct']], use_container_width=True)
 total_pnl = portfolio_df['unrealized_pnl'].sum()
 st.metric("Total Unrealized P&L (Net Fee BEI)", f"Rp {total_pnl:,.2f}", delta=f"{total_pnl:+,.2f}")
-col_hapus, col_exp, _ = st.columns([1, 1, 1])
+col_hapus, col_exp, _ = st.columns([1, 1, 2])
 with col_hapus:
 if st.button("Hapus Semua Posisi", use_container_width=True):
 st.session_state.portfolio = []
@@ -1527,7 +1524,7 @@ use_container_width=True
 )
 with st.expander("🗑️ Hapus Posisi Tertentu"):
 for idx, pos in enumerate(list(st.session_state.portfolio)):
-col_a, col_b = st.columns([4, 1])
+col_a, col_b = st.columns([3, 1])
 with col_a:
 st.write(f"{pos['ticker']} — {int(pos['shares'])//100} Lot @ Rp {float(pos['entry_price']):,.2f}")
 with col_b:
