@@ -278,7 +278,7 @@ def _extract_div_yield_pct(info: Dict[str, Any]) -> Optional[float]:
     dy = _safe_float(info.get("dividendYield"))
     return dy
 
-@st.cache_data(ttl=3600, show_spinner=False, max_entries=30)
+@st.cache_data(ttl=21600, show_spinner=False, max_entries=30)
 def get_ticker_info(ticker: str) -> Dict[str, Any]:
     """Satu cache terpusat untuk yf.Ticker(ticker).info agar tidak fetch 2x."""
     if not ticker or is_index_ticker(ticker):
@@ -415,7 +415,7 @@ def get_fundamental_details(ticker: str) -> Dict[str, Any]:
         'earnings_growth': _safe_float(info.get('earningsGrowth')),
     }
 
-@st.cache_data(ttl=21600, show_spinner=False)
+@st.cache_data(ttl=43200, show_spinner=False)
 def check_upcoming_corporate_event(ticker: str) -> Optional[str]:
     if not ticker or not ticker.upper().endswith(".JK"):
         return None
@@ -592,20 +592,11 @@ def _resample_ohlcv(df: pd.DataFrame, timeframe: str) -> pd.DataFrame:
 @st.cache_data(ttl=CACHE_TTL, max_entries=20, show_spinner=False)
 def load_data(ticker: str, timeframe: str) -> pd.DataFrame:
     fetch_period = _period_for_timeframe(timeframe)
-    # Di Cloud maupun lokal, tarik base harian 5y/10y agar switching timeframe & MTF reuse cache
-    base_period = "5y" if (IS_CLOUD and timeframe != "1mo") else ("10y" if timeframe == "1mo" else fetch_period)
-    base_df = load_daily_base(ticker, base_period)
+    # Jangan paksa 5y pada Cloud untuk 1d agar cold-load ringan (6mo di Cloud, 2y lokal)
+    base_df = load_daily_base(ticker, fetch_period)
     if base_df.empty:
         return pd.DataFrame()
     df = _resample_ohlcv(base_df, timeframe)
-    if timeframe == "1d" and fetch_period != base_period:
-        # Potong sesuai DATA_PERIOD untuk timeframe harian agar cepat & konsisten
-        cutoff_days = {"6mo": 185, "1y": 365, "2y": 730, "5y": 1825}.get(fetch_period)
-        if cutoff_days and len(df) > 0:
-            cutoff_dt = df.index[-1] - pd.Timedelta(days=cutoff_days)
-            sliced = df[df.index >= cutoff_dt]
-            if len(sliced) >= 2:
-                df = sliced
     if len(df) > MAX_CHART_POINTS * 2:
         df = df.tail(MAX_CHART_POINTS * 2)
     df = df.dropna(how='all')
@@ -831,8 +822,9 @@ def train_ml_model(features: pd.DataFrame, labels: pd.Series):
     try:
         if labels.nunique() < 2:
             return None
+        n_est = 40 if IS_CLOUD else 80
         model = RandomForestClassifier(
-            n_estimators=80, max_depth=5, min_samples_leaf=5, random_state=42
+            n_estimators=n_est, max_depth=5, min_samples_leaf=5, random_state=42
         )
         model.fit(features, labels)
         return model
@@ -853,7 +845,8 @@ def train_ml_model_with_validation(features: pd.DataFrame, labels: pd.Series,
             X_val, y_val = features.iloc[split_idx:], labels.iloc[split_idx:]
             if len(X_val) >= 10 and y_tr.nunique() >= 2:
                 val_model = RandomForestClassifier(
-                    n_estimators=80, max_depth=5, min_samples_leaf=5, random_state=42
+                    n_estimators=30 if IS_CLOUD else 50,
+                    max_depth=5, min_samples_leaf=5, random_state=42
                 )
                 val_model.fit(X_tr, y_tr)
                 preds = val_model.predict(X_val)
@@ -862,6 +855,30 @@ def train_ml_model_with_validation(features: pd.DataFrame, labels: pd.Series,
         return final_model, val_acc, len(features)
     except Exception:
         return None, None, len(features)
+
+@st.cache_data(ttl=CACHE_TTL, max_entries=20, show_spinner=False)
+def _cached_ml_predict(cache_sig: str, _features: pd.DataFrame, _labels: pd.Series,
+                       forward_days: int) -> Dict[str, Any]:
+    default_out = {"prob": 0.5, "val_acc": None, "n_samples": 0, "status": "insufficient"}
+    valid = _labels >= 0
+    warmup = 50 if len(_features) >= 110 else (20 if len(_features) >= 80 else 0)
+    if warmup > 0:
+        mask_warmup = pd.Series(True, index=_features.index)
+        mask_warmup.iloc[:warmup] = False
+        valid = valid & mask_warmup
+    X = _features[valid]
+    y = _labels[valid]
+    if len(X) < 30:
+        return default_out
+    model, val_acc, n_samples = train_ml_model_with_validation(X, y, forward_days=forward_days)
+    if model is None:
+        return default_out
+    latest = _features.iloc[-1:].fillna(0)
+    try:
+        prob = float(model.predict_proba(latest)[0][1])
+    except Exception:
+        return default_out
+    return {"prob": prob, "val_acc": val_acc, "n_samples": n_samples, "status": "ok"}
 
 def get_ml_prediction_details(df: pd.DataFrame, volume: pd.Series, ticker: str,
                               timeframe: str = "1d") -> Dict[str, Any]:
@@ -877,27 +894,8 @@ def get_ml_prediction_details(df: pd.DataFrame, volume: pd.Series, ticker: str,
 
     features = build_ml_features(df, volume)
     labels = create_labels(df, forward_days)
-    # Hindari periode warm-up SMA50 yang masih expanding mean
-    warmup = 50 if len(features) >= 110 else (20 if len(features) >= 80 else 0)
-    valid = labels >= 0
-    if warmup > 0:
-        mask_warmup = pd.Series(True, index=features.index)
-        mask_warmup.iloc[:warmup] = False
-        valid = valid & mask_warmup
-    X = features[valid]
-    y = labels[valid]
-    if len(X) < 30:
-        return default_out
-    model, val_acc, n_samples = train_ml_model_with_validation(X, y, forward_days=forward_days)
-    if model is None:
-        return default_out
-    latest = features.iloc[-1:].fillna(0)
-    try:
-        prob = float(model.predict_proba(latest)[0][1])
-    except Exception:
-        return default_out
-    details = {"prob": prob, "val_acc": val_acc, "n_samples": n_samples, "status": "ok"}
-    st.session_state[cache_key] = {'sig': sig, 'prob': prob, 'details': details}
+    details = _cached_ml_predict(sig, features, labels, forward_days)
+    st.session_state[cache_key] = {'sig': sig, 'prob': details['prob'], 'details': details}
     return details
 
 def ml_prediction_score(df: pd.DataFrame, volume: pd.Series, ticker: str,
@@ -1038,14 +1036,23 @@ def get_macro_signal():
     except Exception:
         return "Neutral", 1
 
-@st.cache_data(ttl=CACHE_TTL, max_entries=10, show_spinner=False)
+@st.cache_data(ttl=3600, max_entries=10, show_spinner=False)
 def get_sector_rotation():
-    """Batch download 1x untuk seluruh sektor (sinkron dengan SECTOR_MAP)."""
-    all_tickers = sorted({t for t_list in SECTOR_TICKERS.values() for t in t_list})
+    """Batch download 1x (12 ticker representatif dari 7 sektor, threads=False agar aman di Cloud)."""
+    compact_sectors = {
+        "Bank": ["BBRI.JK", "BMRI.JK", "BBCA.JK"],
+        "Mining": ["ADRO.JK", "ANTM.JK"],
+        "Telco": ["TLKM.JK", "ISAT.JK"],
+        "Consumer": ["ICBP.JK", "INDF.JK"],
+        "Auto": ["ASII.JK"],
+        "Cement": ["SMGR.JK"],
+        "Energy": ["UNTR.JK"],
+    }
+    all_tickers = sorted({t for t_list in compact_sectors.values() for t in t_list})
     try:
         raw = yf.download(
             all_tickers, period="5d", interval="1d",
-            group_by="ticker", progress=False, auto_adjust=False, threads=True
+            group_by="ticker", progress=False, auto_adjust=False, threads=False
         )
     except Exception:
         return "Neutral", {}
@@ -1054,7 +1061,7 @@ def get_sector_rotation():
 
     is_multi = isinstance(raw.columns, pd.MultiIndex)
     sector_perf = {}
-    for sector, tickers in SECTOR_TICKERS.items():
+    for sector, tickers in compact_sectors.items():
         returns = []
         for t in tickers:
             try:
@@ -1229,9 +1236,10 @@ def backtest_strategy(df, initial_capital=1000000, rsi_buy=35, rsi_sell=70,
         'realized_pnls': realized_pnls,
     }
 
-@st.cache_data(ttl=CACHE_TTL, max_entries=15, show_spinner=False)
+@st.cache_data(ttl=1800, max_entries=15, show_spinner=False)
 def get_multi_timeframe_trend(ticker):
-    base_df = load_daily_base(ticker, "5y")
+    mtf_period = "2y" if IS_CLOUD else "5y"
+    base_df = load_daily_base(ticker, mtf_period)
     daily = base_df
     weekly = _resample_ohlcv(base_df, "1wk")
     monthly = _resample_ohlcv(base_df, "1mo")
