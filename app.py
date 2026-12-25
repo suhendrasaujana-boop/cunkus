@@ -280,7 +280,6 @@ def evaluate_fundamental_adjustment(fund: Dict[str, Any]) -> Tuple[float, str]:
             return 0.0, f"ℹ️ PBV tinggi ({pbv:.2f}x) tetapi data ROE tidak tersedia — tidak ada penalti."
         if roe < 5.0:
             return -5.0, f"⚠️ Valuasi Mahal: PBV {pbv:.2f}x tinggi dengan ROE {roe:.2f}% rendah, skor dikurangi 5%."
-
 return 0.0, f"✅ Valuasi tinggi (PBV {pbv:.2f}x) tapi ROE {roe:.2f}% sehat — dianggap wajar (growth)."
 if per is not None and 0 < per <= 15.0 and pbv is not None and 0 < pbv <= 2.0:
 return 5.0, "✅ Fundamental Sehat & Murah (PER <= 15, PBV <= 2), skor ditambah 5%."
@@ -1110,7 +1109,7 @@ if st.button("🔄 Refresh Data", use_container_width=True):
 st.cache_data.clear()
 st.session_state.global_ml_model = None
 for k in list(st.session_state.keys()):
-if k.startswith("_ml_pred"):
+if k.startswith("ml_pred"):
 del st.session_state[k]
 st.rerun()
 st.markdown("---")
@@ -1174,8 +1173,7 @@ st.title(f"📈 {ticker}")
 last_close = safe_last(data['Close'])
 last_high = safe_last(data['High'])
 last_low = safe_last(data['Low'])
-prev_close = data['Close'].iloc[-2]
-if len(data) > 1 else last_close
+prev_close = data['Close'].iloc[-2] if len(data) > 1 else last_close
 change = last_close - prev_close
 change_pct = (change / prev_close) * 100 if prev_close != 0 else 0
 if 'ATR' in data.columns and len(data) > 0 and pd.notna(data['ATR'].iloc[-1]) and data['ATR'].iloc[-1] > 0:
@@ -1250,7 +1248,7 @@ if avg_daily_val > 0 and avg_daily_val < 1_000_000_000:
 st.warning("⚠️ Saham kurang likuid (rata-rata nilai transaksi harian < Rp 1 Miliar).")
 if corp_event_msg:
 st.warning(corp_event_msg)
-c_v1, c_v2, c_v3 = st.columns([1.1, 1.1, 1.8])
+c_v1, c_v2, c_v3 = st.columns([1.2, 1.2, 1.6])
 with c_v1:
 st.metric("Skor Akhir AI", f"{score_main:.1f}%", delta=f"{total_adj_main:+.1f}% Fund/ADX")
 with c_v2:
@@ -1283,7 +1281,7 @@ cp2.metric("🛑 Batas Rugi (Stop Loss)", f"Rp {sl_0:,.0f}", delta=f"-{risk_per_
 cp3.metric("💰 Target Jual (TP 1)", f"Rp {tp_0:,.0f}", delta=f"+{max(0.0, tp_0 - entry_0):,.0f}/lbr")
 cp4.metric("⚖️ Risk : Reward", f"1 : {rr_0:.2f}", delta="Ideal (>1:2)" if rr_0 >= 2 else "Ketat (<1:2)")
 st.subheader("🧮 Hitung Jumlah Lot Aman (Otomatis)")
-ck1, ck2 = st.columns([1.2, 1.8])
+ck1, ck2 = st.columns([1, 2])
 with ck1:
 modal_quick = st.number_input("Masukkan Modal Anda (Rp)", min_value=100_000.0, value=10_000_000.0, step=1_000_000.0, key="quick_modal_tab0")
 with ck2:
@@ -1426,7 +1424,7 @@ WATCHLIST_PRESETS = {
 "IHSG Blue Chips (Legacy)": IHSG_BLUE_CHIPS,
 "Custom (Ketik Sendiri)": []
 }
-col_w1, col_w2 = st.columns([1.2, 1.8])
+col_w1, col_w2 = st.columns([1, 2])
 with col_w1:
 selected_preset = st.selectbox("Pilih Daftar Saham", list(WATCHLIST_PRESETS.keys()))
 with col_w2:
@@ -1507,7 +1505,7 @@ portfolio_df.loc[mask_pos, 'pnl_pct'] = (
 st.dataframe(portfolio_df[['ticker', 'entry_date', 'Lot', 'shares', 'entry_price', 'current_price', 'unrealized_pnl', 'pnl_pct']], use_container_width=True)
 total_pnl = portfolio_df['unrealized_pnl'].sum()
 st.metric("Total Unrealized P&L (Net Fee BEI)", f"Rp {total_pnl:,.2f}", delta=f"{total_pnl:+,.2f}")
-col_hapus, col_exp, _ = st.columns([1, 1, 2])
+col_hapus, col_exp, _ = st.columns([1, 1, 1])
 with col_hapus:
 if st.button("Hapus Semua Posisi", use_container_width=True):
 st.session_state.portfolio = []
@@ -1524,7 +1522,7 @@ use_container_width=True
 )
 with st.expander("🗑️ Hapus Posisi Tertentu"):
 for idx, pos in enumerate(list(st.session_state.portfolio)):
-col_a, col_b = st.columns([3, 1])
+col_a, col_b = st.columns([4, 1])
 with col_a:
 st.write(f"{pos['ticker']} — {int(pos['shares'])//100} Lot @ Rp {float(pos['entry_price']):,.2f}")
 with col_b:
