@@ -1,4 +1,3 @@
-
 # ========== SMART MARKET DASHBOARD (ENHANCED & OPTIMIZED) ==========
 import streamlit as st
 import yfinance as yf
@@ -281,7 +280,7 @@ def evaluate_fundamental_adjustment(fund: Dict[str, Any]) -> Tuple[float, str]:
             return 0.0, f"ℹ️ PBV tinggi ({pbv:.2f}x) tetapi data ROE tidak tersedia — tidak ada penalti."
         if roe < 5.0:
             return -5.0, f"⚠️ Valuasi Mahal: PBV {pbv:.2f}x tinggi dengan ROE {roe:.2f}% rendah, skor dikurangi 5%."
-Use code with caution.
+
 return 0.0, f"✅ Valuasi tinggi (PBV {pbv:.2f}x) tapi ROE {roe:.2f}% sehat — dianggap wajar (growth)."
 if per is not None and 0 < per <= 15.0 and pbv is not None and 0 < pbv <= 2.0:
 return 5.0, "✅ Fundamental Sehat & Murah (PER ≤ 15, PBV ≤ 2), skor ditambah 5%."
