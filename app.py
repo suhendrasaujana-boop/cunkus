@@ -311,13 +311,8 @@ def evaluate_fundamental_adjustment(fund: Dict[str, Any]) -> Tuple[float, str]:
         return 5.0, "✅ Fundamental Sehat & Murah (PER ≤ 15, PBV ≤ 2), skor ditambah 5%."
     return 0.0, "✅ Fundamental Netral / Wajar."
 
-# ========== DETEKSI JEBakan UPPER WICK / BULL TRAP ==========
+# ========== DETEKSI JEBAKAN UPPER WICK / BULL TRAP ==========
 def detect_upper_wick_trap(df: pd.DataFrame) -> Dict[str, Any]:
-    """
-    Deteksi bull trap pada candlestick TERAKHIR:
-    - Upper wick >= 50% dari total range (High - Low)
-    - Disertai volume spike (>= 1.5x Volume_MA) ATAU harga dekat resistance (>= 95%)
-    """
     empty = {"is_trap": False, "upper_wick_pct": 0.0, "volume_ratio": 0.0,
              "near_resistance": False, "upper_wick": 0.0, "candle_range": 0.0}
     if df is None or df.empty:
@@ -341,7 +336,7 @@ def detect_upper_wick_trap(df: pd.DataFrame) -> Dict[str, Any]:
         near_resistance = False
         if 'resistance' in df.columns:
             res = safe_last(df['resistance'], 0.0)
-            if res > 0 and close >= res * 0.95:
+            if res > 0 and (high >= res * 0.99 or close >= res * 0.985):
                 near_resistance = True
         is_trap = (upper_wick_pct >= 0.50) and (volume_ratio >= 1.5 or near_resistance)
         return {
@@ -354,6 +349,42 @@ def detect_upper_wick_trap(df: pd.DataFrame) -> Dict[str, Any]:
         }
     except Exception:
         return empty
+
+# ========== RADAR BERITA EKONOMI INDONESIA (GOOGLE NEWS RSS) ==========
+@st.cache_data(ttl=1800, show_spinner=False, max_entries=25)
+def get_indo_stock_news(ticker_str: str) -> List[Dict[str, str]]:
+    import urllib.request
+    import urllib.parse
+    import xml.etree.ElementTree as ET
+    clean_code = ticker_str.replace(".JK", "").replace("^", "").strip().upper()
+    if not clean_code or ticker_str.startswith("^"):
+        return []
+    query = f'"{clean_code}" saham (site:kontan.co.id OR site:cnbcindonesia.com OR site:bisnis.com OR site:katadata.co.id)'
+    url = f"https://google.com{urllib.parse.quote(query)}&hl=id&gl=ID&ceid=ID:id"
+    pos_words = ["dividen", "laba naik", "tumbuh", "buyback", "akuisisi", "untung", "rekor", "ekspansi", "melonjak"]
+    neg_words = ["rugi", "anjlok", "suspensi", "msci", "gugat", "utang", "turun", "koreksi", "delisting", "arb"]
+    results = []
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            xml_data = resp.read()
+        root = ET.fromstring(xml_data)
+        for item in root.findall("./channel/item")[:5]:
+            title = item.findtext("title") or ""
+            link = item.findtext("link") or ""
+            pub_date = (item.findtext("pubDate") or "")[:16]
+            title_lower = title.lower()
+            if any(w in title_lower for w in neg_words):
+                sentiment = "🔴 Waspada"
+            elif any(w in title_lower for w in pos_words):
+                sentiment = "🟢 Positif"
+            else:
+                sentiment = "⚪ Netral"
+            results.append({"title": title, "link": link, "date": pub_date, "sentiment": sentiment})
+    except Exception:
+        return []
+    return results
+
 
 # ========== BREAKOUT CONFIRMATION (with Bull Trap Awareness) ==========
 def breakout_status(df: pd.DataFrame) -> Dict[str, Any]:
