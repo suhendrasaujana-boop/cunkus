@@ -1,4 +1,3 @@
-# ========== COPY MULAI DARI SINI ==========
 import streamlit as st
 import yfinance as yf
 import pandas as pd
@@ -71,27 +70,34 @@ BREAKOUT_ATR_MULT = 0.5
 BREAKOUT_MIN_PCT = 0.005
 ATR_STOP_MULT = 2.0
 MAX_RISK_PCT_WARNING = 2.0
+IDX_MIN_PRICE = 50.0
+MAX_SL_DISTANCE_PCT = 0.15
+BUY_FEE_IDX = 0.0015
+SELL_FEE_IDX = 0.0025
 
 SECTOR_MAP = {
-    "Bank": ["BBRI", "BMRI", "BBCA"],
-    "Mining": ["ADRO", "ITMG", "ANTM", "MDKA"],
+    "Bank": ["BBRI", "BMRI", "BBCA", "BBNI", "BRIS"],
+    "Mining": ["ADRO", "ITMG", "ANTM", "MDKA", "MBMA", "INCO", "PTBA", "AMMN"],
     "Telco": ["TLKM", "EXCL", "ISAT"],
-    "Consumer": ["ICBP", "INDF", "UNVR", "CPIN", "JPFA"],
+    "Consumer": ["ICBP", "INDF", "UNVR", "CPIN", "JPFA", "KLBF", "MYOR"],
     "Auto": ["ASII"],
     "Cement": ["SMGR"],
-    "Energy": ["UNTR"],
+    "Energy": ["UNTR", "MEDC", "PGAS"],
 }
 SECTOR_TICKERS = {
     sector: [f"{code}.JK" for code in codes]
     for sector, codes in SECTOR_MAP.items()
 }
 
+
 # ========== HELPER: TIMEFRAME-AWARE LOOKBACK & FORWARD ==========
 def get_lookback_window(timeframe: str) -> int:
     return {"1d": 20, "1wk": 12, "1mo": 6}.get(timeframe, 20)
 
+
 def get_forward_days(timeframe: str) -> int:
     return {"1d": 5, "1wk": 4, "1mo": 1}.get(timeframe, 5)
+
 
 # ========== SESSION STATE ==========
 if 'last_resistance' not in st.session_state:
@@ -114,6 +120,9 @@ if 'global_feature_names' not in st.session_state:
     st.session_state.global_feature_names = []
 if '_last_ticker' not in st.session_state:
     st.session_state._last_ticker = None
+if '_last_timeframe' not in st.session_state:
+    st.session_state._last_timeframe = None
+
 
 # ========== FUNGSI BANTU ==========
 def safe_last(series, default=0.0):
@@ -140,6 +149,7 @@ def safe_last(series, default=0.0):
         return default if pd.isna(series) else series
     return default
 
+
 def safe_mean(series, default=0.0):
     if series is None:
         return default
@@ -156,21 +166,27 @@ def safe_mean(series, default=0.0):
         return default if pd.isna(series) else series
     return default
 
-def has_volume(volume: pd.Series) -> bool:
+
+def has_volume(volume) -> bool:
     return volume is not None and isinstance(volume, pd.Series) and volume.sum() > 0
+
 
 def safe_sma(series: pd.Series, window: int) -> pd.Series:
     return series.rolling(window, min_periods=1).mean()
 
+
 def wib_today() -> date:
     return datetime.now(WIB_TZ).date()
+
 
 def is_index_ticker(ticker: str) -> bool:
     return bool(ticker) and ticker.strip().startswith('^')
 
+
 def is_idx_stock(ticker: str) -> bool:
     t = (ticker or '').strip().upper()
     return t.endswith('.JK') and not t.startswith('^')
+
 
 def format_compact_number(val: float, decimals: int = 2) -> str:
     if val is None or pd.isna(val):
@@ -187,6 +203,7 @@ def format_compact_number(val: float, decimals: int = 2) -> str:
         return f"{sign}{abs_val/1e3:.{decimals}f}K"
     return f"{float(val):,.{decimals}f}"
 
+
 def format_price(val: float, ticker: str = "", with_currency: bool = True) -> str:
     if val is None or pd.isna(val):
         return "N/A"
@@ -194,16 +211,20 @@ def format_price(val: float, ticker: str = "", with_currency: bool = True) -> st
         return f"Rp {val:,.0f}" if with_currency else f"{val:,.0f}"
     return f"{val:,.2f}"
 
+
 def fix_ticker(ticker: str) -> str:
     ticker = (ticker or '').strip().upper()
-    if not ticker:
+    if not ticker or ticker in ("NAN", "NONE", "NULL"):
         return ""
     if ticker.startswith('^') or ticker.endswith('.JK'):
         return ticker
     return ticker + '.JK'
 
+
 def upsert_portfolio_position(ticker: str, entry_date: str, entry_price: float,
-                                shares: int, buy_fee: float = 0.0015):
+                              shares: int, buy_fee: float = BUY_FEE_IDX) -> str:
+    if not ticker or entry_price <= 0 or shares <= 0:
+        return "invalid"
     net_entry_price = float(entry_price) * (1.0 + buy_fee)
     for item in st.session_state.portfolio:
         if item['ticker'] == ticker:
@@ -211,6 +232,8 @@ def upsert_portfolio_position(ticker: str, entry_date: str, entry_price: float,
             old_cost = float(item['entry_price']) * old_shares
             new_cost = net_entry_price * int(shares)
             total_shares = old_shares + int(shares)
+            if total_shares <= 0:
+                return "invalid"
             item['entry_price'] = round((old_cost + new_cost) / total_shares, 2)
             item['shares'] = total_shares
             item['entry_date'] = entry_date
@@ -223,37 +246,43 @@ def upsert_portfolio_position(ticker: str, entry_date: str, entry_price: float,
     })
     return "added"
 
+
 # ========== FRAKSI HARGA BEI ==========
+def get_idx_tick_size(price: float) -> int:
+    if price < 200:
+        return 1
+    elif price < 500:
+        return 2
+    elif price < 2000:
+        return 5
+    elif price < 5000:
+        return 10
+    return 25
+
+
 def round_idx_tick(price: float, ticker: str = "", mode: str = "nearest") -> float:
     if price is None or pd.isna(price) or price <= 0:
         return 0.0
     if ticker and not ticker.upper().endswith(".JK"):
         return round(float(price), 2)
-    if price < 200:
-        tick = 1
-    elif price < 500:
-        tick = 2
-    elif price < 2000:
-        tick = 5
-    elif price < 5000:
-        tick = 10
-    else:
-        tick = 25
+    tick = get_idx_tick_size(float(price))
     if mode == "floor":
         return float(np.floor(price / tick) * tick)
     elif mode == "ceil":
         return float(np.ceil(price / tick) * tick)
     return float(round(price / tick) * tick)
 
-# ========== UNIFIED TICKER INFO ==========
+
+# ========== UNIFIED TICKER INFO & CURRENCY NORMALIZATION ==========
 def _safe_float(val) -> Optional[float]:
     if val is None:
         return None
     try:
         f = float(val)
-        return None if pd.isna(f) else f
+        return None if (pd.isna(f) or not np.isfinite(f)) else f
     except (TypeError, ValueError):
         return None
+
 
 def _extract_div_yield_pct(info: Dict[str, Any]) -> Optional[float]:
     tady = _safe_float(info.get("trailingAnnualDividendYield"))
@@ -270,6 +299,60 @@ def _extract_div_yield_pct(info: Dict[str, Any]) -> Optional[float]:
     dy = _safe_float(info.get("dividendYield"))
     return dy
 
+
+@st.cache_data(ttl=CACHE_TTL, max_entries=15, show_spinner=False)
+def get_fx_rate(from_curr: str, to_curr: str) -> Optional[float]:
+    fc = (from_curr or "").strip().upper()
+    tc = (to_curr or "").strip().upper()
+    if not fc or not tc:
+        return None
+    if fc == tc:
+        return 1.0
+    try:
+        pair = f"{fc}{tc}=X"
+        df = yf.download(pair, period="5d", interval="1d", progress=False, auto_adjust=False)
+        if df is None or df.empty:
+            return None
+        if isinstance(df.columns, pd.MultiIndex):
+            df.columns = df.columns.get_level_values(0)
+        if 'Close' not in df.columns:
+            return None
+        close = df['Close']
+        if isinstance(close, pd.DataFrame):
+            close = close.iloc[:, 0]
+        close = close.dropna()
+        if close.empty:
+            return None
+        rate = _safe_float(close.iloc[-1])
+        return rate if (rate is not None and rate > 0) else None
+    except Exception:
+        return None
+
+
+def _normalize_valuation_ratio(raw_val: Optional[float], trade_curr: str,
+                               fin_curr: str, fx_rate: Optional[float],
+                               min_plausible: float = 0.05) -> Tuple[Optional[float], bool]:
+    """
+    Mendeteksi dan mengoreksi rasio valuasi Yahoo Finance (PBV/PER) yang
+    terdistorsi akibat perbedaan mata uang perdagangan (misal IDR) dan
+    mata uang laporan keuangan (misal USD pada MBMA, ADRO, ITMG, INCO).
+    """
+    if raw_val is None:
+        return None, False
+    tc = (trade_curr or "").strip().upper()
+    fc = (fin_curr or "").strip().upper()
+    if not tc or not fc or tc == fc:
+        return raw_val, False
+    if abs(raw_val) > 100.0:
+        if fx_rate is not None and fx_rate > 10.0:
+            converted = raw_val / fx_rate
+            if abs(converted) >= min_plausible:
+                return converted, True
+        elif abs(raw_val) > 500.0:
+            return None, True
+    return raw_val, False
+
+
 @st.cache_data(ttl=21600, show_spinner=False, max_entries=30)
 def get_ticker_info(ticker: str) -> Dict[str, Any]:
     if not ticker or is_index_ticker(ticker):
@@ -280,41 +363,91 @@ def get_ticker_info(ticker: str) -> Dict[str, Any]:
     except Exception:
         return {}
 
+
 def get_fundamental_summary(ticker: str) -> Dict[str, Any]:
     info = get_ticker_info(ticker)
     if not info:
         return {}
+    trade_curr = (info.get("currency") or "").strip().upper()
+    fin_curr = (info.get("financialCurrency") or "").strip().upper()
+    fx_rate = get_fx_rate(fin_curr, trade_curr) if (trade_curr and fin_curr and trade_curr != fin_curr) else None
+
+    raw_per = _safe_float(info.get("trailingPE"))
+    raw_pbv = _safe_float(info.get("priceToBook"))
+    per, per_fx = _normalize_valuation_ratio(raw_per, trade_curr, fin_curr, fx_rate, min_plausible=0.1)
+    pbv, pbv_fx = _normalize_valuation_ratio(raw_pbv, trade_curr, fin_curr, fx_rate, min_plausible=0.05)
+
     roe = _safe_float(info.get("returnOnEquity"))
+    eg = _safe_float(info.get("earningsGrowth"))
+    rg = _safe_float(info.get("revenueGrowth"))
+    pm = _safe_float(info.get("profitMargins"))
+
     return {
-        "PER": _safe_float(info.get("trailingPE")),
-        "PBV": _safe_float(info.get("priceToBook")),
+        "PER": per,
+        "PBV": pbv,
         "MarketCap": _safe_float(info.get("marketCap")),
         "DivYield": _extract_div_yield_pct(info),
         "ROE": (roe * 100.0) if roe is not None else None,
+        "EarningsGrowth": (eg * 100.0) if eg is not None else None,
+        "RevenueGrowth": (rg * 100.0) if rg is not None else None,
+        "ProfitMargin": (pm * 100.0) if pm is not None else None,
+        "TradeCurrency": trade_curr,
+        "FinancialCurrency": fin_curr,
+        "FXRate": fx_rate,
+        "FXAdjusted": bool(per_fx or pbv_fx),
     }
+
 
 def evaluate_fundamental_adjustment(fund: Dict[str, Any]) -> Tuple[float, str]:
     if not fund:
         return 0.0, "ℹ️ Data fundamental tidak tersedia (menggunakan 100% teknikal & ML)."
+
     per = fund.get("PER")
     pbv = fund.get("PBV")
     roe = fund.get("ROE")
+    eg = fund.get("EarningsGrowth")
+    rg = fund.get("RevenueGrowth")
+    fx_adj = fund.get("FXAdjusted", False)
+    fin_curr = fund.get("FinancialCurrency") or ""
+    trade_curr = fund.get("TradeCurrency") or ""
+    fx_note = f" (kurs {fin_curr}/{trade_curr} disesuaikan)" if fx_adj and fin_curr and trade_curr else ""
+
     if per is not None and per <= 0:
-        return -10.0, "⚠️ Fundamental Lemah: Perusahaan tercatat rugi (PER negatif), skor dikurangi 10%."
+        return -10.0, f"⚠️ Fundamental Lemah: Perusahaan tercatat rugi (PER negatif){fx_note}, skor dikurangi 10%."
+
+    high_eg = eg is not None and eg >= 20.0
+    high_rg = rg is not None and rg >= 15.0
+    strong_growth = high_eg or high_rg
+
     if pbv is not None and pbv > 8.0:
         if roe is None:
-            return 0.0, f"ℹ️ PBV tinggi ({pbv:.2f}x) tetapi data ROE tidak tersedia — tidak ada penalti."
+            if strong_growth:
+                return 3.0, f"🚀 Valuasi tinggi (PBV {pbv:.2f}x) ditopang pertumbuhan kuat{fx_note}, skor ditambah 3%."
+            return 0.0, f"ℹ️ PBV tinggi ({pbv:.2f}x) tetapi data ROE tidak tersedia{fx_note} — tidak ada penalti."
         if roe < 5.0:
-            return -5.0, f"⚠️ Valuasi Mahal: PBV {pbv:.2f}x tinggi dengan ROE {roe:.2f}% rendah, skor dikurangi 5%."
-        return 0.0, f"✅ Valuasi tinggi (PBV {pbv:.2f}x) tapi ROE {roe:.2f}% sehat — dianggap wajar (growth)."
+            return -5.0, f"⚠️ Valuasi Mahal: PBV {pbv:.2f}x tinggi dengan ROE {roe:.2f}% rendah{fx_note}, skor dikurangi 5%."
+        if roe >= 10.0 and strong_growth:
+            return 3.0, f"🚀 Growth Stock Solid: PBV {pbv:.2f}x dengan ROE {roe:.2f}% & pertumbuhan kuat{fx_note}, skor ditambah 3%."
+        return 0.0, f"✅ Valuasi tinggi (PBV {pbv:.2f}x) tapi ROE {roe:.2f}% sehat{fx_note} — dianggap wajar (growth)."
+
     if per is not None and 0 < per <= 15.0 and pbv is not None and 0 < pbv <= 2.0:
-        return 5.0, "✅ Fundamental Sehat & Murah (PER ≤ 15, PBV ≤ 2), skor ditambah 5%."
-    return 0.0, "✅ Fundamental Netral / Wajar."
+        return 5.0, f"✅ Fundamental Sehat & Murah (PER ≤ 15, PBV ≤ 2){fx_note}, skor ditambah 5%."
+
+    if roe is not None and roe >= 10.0 and strong_growth:
+        return 5.0, f"🚀 Fundamental Growth Kuat (ROE {roe:.1f}% & pertumbuhan laba/pendapatan tinggi){fx_note}, skor ditambah 5%."
+
+    if strong_growth and (roe is None or roe >= 5.0):
+        return 3.0, f"📈 Pertumbuhan Positif (Earnings/Revenue Growth tinggi){fx_note}, skor ditambah 3%."
+
+    return 0.0, f"✅ Fundamental Netral / Wajar{fx_note}."
+
 
 # ========== DETEKSI JEBAKAN UPPER WICK / BULL TRAP ==========
 def detect_upper_wick_trap(df: pd.DataFrame) -> Dict[str, Any]:
-    empty = {"is_trap": False, "upper_wick_pct": 0.0, "volume_ratio": 0.0,
-             "near_resistance": False, "upper_wick": 0.0, "candle_range": 0.0}
+    empty = {
+        "is_trap": False, "upper_wick_pct": 0.0, "volume_ratio": 0.0,
+        "near_resistance": False, "upper_wick": 0.0, "candle_range": 0.0
+    }
     if df is None or df.empty:
         return empty
     try:
@@ -323,7 +456,7 @@ def detect_upper_wick_trap(df: pd.DataFrame) -> Dict[str, Any]:
         low = float(last['Low'])
         close = float(last['Close'])
         open_price = float(last['Open']) if 'Open' in df.columns else close
-        if pd.isna(high) or pd.isna(low) or high <= low:
+        if any(pd.isna(v) for v in (high, low, close, open_price)) or high <= low:
             return empty
         candle_range = high - low
         upper_wick = high - max(open_price, close)
@@ -332,7 +465,9 @@ def detect_upper_wick_trap(df: pd.DataFrame) -> Dict[str, Any]:
         if 'Volume' in df.columns and 'Volume_MA' in df.columns:
             vol_ma = safe_last(df['Volume_MA'], 0.0)
             if vol_ma > 0:
-                volume_ratio = float(last.get('Volume', 0)) / vol_ma
+                vol_val = float(last.get('Volume', 0))
+                if not pd.isna(vol_val):
+                    volume_ratio = vol_val / vol_ma
         near_resistance = False
         if 'resistance' in df.columns:
             res = safe_last(df['resistance'], 0.0)
@@ -350,6 +485,7 @@ def detect_upper_wick_trap(df: pd.DataFrame) -> Dict[str, Any]:
     except Exception:
         return empty
 
+
 # ========== RADAR BERITA EKONOMI INDONESIA (GOOGLE NEWS RSS) ==========
 @st.cache_data(ttl=1800, show_spinner=False, max_entries=25)
 def get_indo_stock_news(ticker_str: str) -> List[Dict[str, str]]:
@@ -357,10 +493,10 @@ def get_indo_stock_news(ticker_str: str) -> List[Dict[str, str]]:
     import urllib.parse
     import xml.etree.ElementTree as ET
     clean_code = ticker_str.replace(".JK", "").replace("^", "").strip().upper()
-    if not clean_code or ticker_str.startswith("^"):
+    if not clean_code or ticker_str.strip().startswith("^"):
         return []
     query = f'"{clean_code}" saham (site:kontan.co.id OR site:cnbcindonesia.com OR site:bisnis.com OR site:katadata.co.id)'
-    url = f"https://google.com{urllib.parse.quote(query)}&hl=id&gl=ID&ceid=ID:id"
+    url = f"https://news.google.com/rss/search?q={urllib.parse.quote(query)}&hl=id&gl=ID&ceid=ID:id"
     pos_words = ["dividen", "laba naik", "tumbuh", "buyback", "akuisisi", "untung", "rekor", "ekspansi", "melonjak"]
     neg_words = ["rugi", "anjlok", "suspensi", "msci", "gugat", "utang", "turun", "koreksi", "delisting", "arb"]
     results = []
@@ -395,8 +531,10 @@ def breakout_status(df: pd.DataFrame) -> Dict[str, Any]:
     if prev_resistance is None or pd.isna(prev_resistance) or prev_resistance <= 0:
         return {"state": "no_data", "excess": 0.0, "threshold": 0.0}
     atr = safe_last(df['ATR'], 0.0) if 'ATR' in df.columns else 0.0
-    threshold = max(prev_resistance * BREAKOUT_MIN_PCT,
-                    BREAKOUT_ATR_MULT * atr if atr > 0 else 0.0)
+    threshold = max(
+        prev_resistance * BREAKOUT_MIN_PCT,
+        BREAKOUT_ATR_MULT * atr if atr > 0 else 0.0
+    )
     excess = last_close - prev_resistance
     if excess > threshold:
         trap_info = detect_upper_wick_trap(df)
@@ -408,16 +546,23 @@ def breakout_status(df: pd.DataFrame) -> Dict[str, Any]:
                 "upper_wick_pct": trap_info.get("upper_wick_pct", 0.0),
                 "volume_ratio": trap_info.get("volume_ratio", 0.0),
             }
-        return {"state": "confirmed", "excess": excess, "threshold": threshold,
-                "excess_pct": excess / prev_resistance * 100,
-                "resistance": prev_resistance, "atr": atr}
+        return {
+            "state": "confirmed", "excess": excess, "threshold": threshold,
+            "excess_pct": excess / prev_resistance * 100,
+            "resistance": prev_resistance, "atr": atr
+        }
     elif excess > 0:
-        return {"state": "pending", "excess": excess, "threshold": threshold,
-                "excess_pct": excess / prev_resistance * 100,
-                "resistance": prev_resistance, "atr": atr}
+        return {
+            "state": "pending", "excess": excess, "threshold": threshold,
+            "excess_pct": excess / prev_resistance * 100,
+            "resistance": prev_resistance, "atr": atr
+        }
     else:
-        return {"state": "none", "excess": excess, "threshold": threshold,
-                "resistance": prev_resistance, "atr": atr}
+        return {
+            "state": "none", "excess": excess, "threshold": threshold,
+            "resistance": prev_resistance, "atr": atr
+        }
+
 
 def should_notify_breakout(current_price: float, resistance: float,
                             atr: float = 0.0, min_pct: float = BREAKOUT_MIN_PCT) -> bool:
@@ -437,9 +582,8 @@ def should_notify_breakout(current_price: float, resistance: float,
     if st.session_state.last_breakout_notify_time is None:
         return True
     cooldown = timedelta(hours=st.session_state.user_breakout_cooldown_hours)
-    if datetime.now() - st.session_state.last_breakout_notify_time > cooldown:
-        return True
-    return False
+    return datetime.now() - st.session_state.last_breakout_notify_time > cooldown
+
 
 def should_notify_volume_spike(volume_ratio: float) -> bool:
     if volume_ratio is None or pd.isna(volume_ratio):
@@ -449,9 +593,8 @@ def should_notify_volume_spike(volume_ratio: float) -> bool:
     if st.session_state.last_volume_notify_time is None:
         return True
     cooldown = timedelta(hours=st.session_state.user_volume_cooldown_hours)
-    if datetime.now() - st.session_state.last_volume_notify_time > cooldown:
-        return True
-    return False
+    return datetime.now() - st.session_state.last_volume_notify_time > cooldown
+
 
 def show_notification(message: str, type: str = "toast", icon: str = "ℹ️"):
     if type == "toast" and hasattr(st, 'toast'):
@@ -466,14 +609,24 @@ def show_notification(message: str, type: str = "toast", icon: str = "ℹ️"):
         else:
             st.info(message)
 
+
 # ========== FUNDAMENTAL DETAILS ==========
 def get_fundamental_details(ticker: str) -> Dict[str, Any]:
     info = get_ticker_info(ticker)
     if not info:
         return {}
+    trade_curr = (info.get("currency") or "").strip().upper()
+    fin_curr = (info.get("financialCurrency") or "").strip().upper()
+    fx_rate = get_fx_rate(fin_curr, trade_curr) if (trade_curr and fin_curr and trade_curr != fin_curr) else None
+
+    raw_pe = _safe_float(info.get('trailingPE'))
+    raw_pb = _safe_float(info.get('priceToBook'))
+    pe, pe_fx = _normalize_valuation_ratio(raw_pe, trade_curr, fin_curr, fx_rate, min_plausible=0.1)
+    pb, pb_fx = _normalize_valuation_ratio(raw_pb, trade_curr, fin_curr, fx_rate, min_plausible=0.05)
+
     return {
-        'pe': _safe_float(info.get('trailingPE')),
-        'pb': _safe_float(info.get('priceToBook')),
+        'pe': pe,
+        'pb': pb,
         'div_yield_pct': _extract_div_yield_pct(info),
         'market_cap': _safe_float(info.get('marketCap')),
         'sector': info.get('sector'),
@@ -483,7 +636,12 @@ def get_fundamental_details(ticker: str) -> Dict[str, Any]:
         'profit_margin': _safe_float(info.get('profitMargins')),
         'revenue_growth': _safe_float(info.get('revenueGrowth')),
         'earnings_growth': _safe_float(info.get('earningsGrowth')),
+        'trade_currency': trade_curr,
+        'financial_currency': fin_curr,
+        'fx_rate': fx_rate,
+        'fx_adjusted': bool(pe_fx or pb_fx),
     }
+
 
 @st.cache_data(ttl=43200, show_spinner=False)
 def check_upcoming_corporate_event(ticker: str) -> Optional[str]:
@@ -523,6 +681,7 @@ def check_upcoming_corporate_event(ticker: str) -> Optional[str]:
     except Exception:
         return None
 
+
 def get_ticker_sector(ticker: str) -> Optional[str]:
     t_clean = ticker.replace(".JK", "").replace("^", "").upper()
     for sector, stocks in SECTOR_MAP.items():
@@ -530,11 +689,14 @@ def get_ticker_sector(ticker: str) -> Optional[str]:
             return sector
     return None
 
+
 # ========== AI MODERN: ADX REGIME + XAI + DYNAMIC SIZING ==========
 def detect_market_regime(df: pd.DataFrame) -> Dict[str, Any]:
     if df is None or len(df) < 20:
-        return {"regime": "Unknown", "adx": 0.0, "adj": 0.0,
-                "desc": "ℹ️ Data belum cukup untuk hitung ADX."}
+        return {
+            "regime": "Unknown", "adx": 0.0, "adj": 0.0,
+            "desc": "ℹ️ Data belum cukup untuk hitung ADX."
+        }
     try:
         adx_series = ta.trend.ADXIndicator(
             high=df['High'], low=df['Low'], close=df['Close'], window=14
@@ -558,9 +720,10 @@ def detect_market_regime(df: pd.DataFrame) -> Dict[str, Any]:
             "desc": f"⚖️ **Rezim Transisi (ADX {adx_val:.1f}):** Momentum tren mulai terbentuk."
         }
 
+
 def generate_xai_explanation(breakdown: Dict[str, float], macro_status: str,
-                              fund_adj: float = 0.0, regime_adj: float = 0.0,
-                              trap_adj: float = 0.0) -> List[str]:
+                             fund_adj: float = 0.0, regime_adj: float = 0.0,
+                             trap_adj: float = 0.0) -> List[str]:
     comp_map = {
         "Rule Engine": breakdown.get("rule", 50.0),
         "ML Model": breakdown.get("ml", 50.0),
@@ -582,7 +745,7 @@ def generate_xai_explanation(breakdown: Dict[str, float], macro_status: str,
     elif "ON" in str(macro_status).upper():
         reasons.append("🟢 **Faktor Makro:** Pasar global/IHSG mendukung (**Risk ON**).")
     if fund_adj > 0:
-        reasons.append(f"🟢 **Fundamental:** Memberi bonus **{fund_adj:+.1f}%** (valuasi menarik).")
+        reasons.append(f"🟢 **Fundamental:** Memberi bonus **{fund_adj:+.1f}%** (valuasi/growth menarik).")
     elif fund_adj < 0:
         reasons.append(f"🔴 **Fundamental:** Memberi penalti **{fund_adj:+.1f}%** (valuasi/rugi).")
     if regime_adj > 0:
@@ -595,8 +758,9 @@ def generate_xai_explanation(breakdown: Dict[str, float], macro_status: str,
         )
     return reasons
 
+
 def get_dynamic_risk_pct(final_score: float, macro_status: str,
-                          max_risk: float = 2.0) -> Tuple[float, str]:
+                         max_risk: float = 2.0) -> Tuple[float, str]:
     is_risk_on = "ON" in str(macro_status).upper()
     if final_score >= 80 and is_risk_on:
         return max_risk, f"Porsi Penuh ({max_risk:.1f}% risiko modal — keyakinan tinggi & Risk ON)"
@@ -610,6 +774,7 @@ def get_dynamic_risk_pct(final_score: float, macro_status: str,
         risk = round(max_risk * 0.25, 2)
         return risk, f"Mode Defensif ({risk:.1f}% risiko modal — disarankan Wait & See)"
 
+
 # ========== LOAD DATA ==========
 def _period_for_timeframe(timeframe: str) -> str:
     if timeframe == "1mo":
@@ -617,6 +782,7 @@ def _period_for_timeframe(timeframe: str) -> str:
     if timeframe == "1wk":
         return "5y"
     return DATA_PERIOD
+
 
 @st.cache_data(ttl=CACHE_TTL, max_entries=15, show_spinner=False)
 def load_daily_base(ticker: str, fetch_period: str) -> pd.DataFrame:
@@ -634,25 +800,33 @@ def load_daily_base(ticker: str, fetch_period: str) -> pd.DataFrame:
         if 'Volume' in df.columns:
             df['Volume'] = df['Volume'].fillna(0)
         return df
-    except Exception as e:
-        st.error(f"Error loading data for {ticker}: {e}")
+    except Exception:
         return pd.DataFrame()
+
 
 def _resample_ohlcv(df: pd.DataFrame, timeframe: str) -> pd.DataFrame:
     if df is None or df.empty:
         return pd.DataFrame()
     out = df.copy()
+    if 'Volume' not in out.columns:
+        out['Volume'] = 0
+    agg_rules = {
+        col: fn for col, fn in [
+            ('Open', 'first'), ('High', 'max'), ('Low', 'min'),
+            ('Close', 'last'), ('Volume', 'sum')
+        ] if col in out.columns
+    }
     if timeframe == "1wk":
-        out = out.resample('W-FRI').agg({
-            'Open': 'first', 'High': 'max', 'Low': 'min',
-            'Close': 'last', 'Volume': 'sum'
-        }).dropna()
+        out = out.resample('W-FRI').agg(agg_rules).dropna()
     elif timeframe == "1mo":
-        out = out.resample('ME').agg({
-            'Open': 'first', 'High': 'max', 'Low': 'min',
-            'Close': 'last', 'Volume': 'sum'
-        }).dropna()
+        try:
+            out = out.resample('ME').agg(agg_rules).dropna()
+        except ValueError:
+            out = out.resample('M').agg(agg_rules).dropna()
+    if 'Volume' not in out.columns:
+        out['Volume'] = 0
     return out
+
 
 @st.cache_data(ttl=CACHE_TTL, max_entries=20, show_spinner=False)
 def load_data(ticker: str, timeframe: str) -> pd.DataFrame:
@@ -674,6 +848,7 @@ def load_data(ticker: str, timeframe: str) -> pd.DataFrame:
         df['Volume'] = df['Volume'].fillna(0)
     return df
 
+
 @st.cache_data(ttl=1800, max_entries=15, show_spinner=False)
 def load_backtest_data(ticker: str, timeframe: str = "1d") -> pd.DataFrame:
     try:
@@ -684,6 +859,8 @@ def load_backtest_data(ticker: str, timeframe: str = "1d") -> pd.DataFrame:
             return pd.DataFrame()
         if isinstance(df.columns, pd.MultiIndex):
             df.columns = df.columns.get_level_values(0)
+        if 'Volume' not in df.columns:
+            df['Volume'] = 0
         df.index = pd.to_datetime(df.index)
         df = df.dropna(how='all')
         df = _resample_ohlcv(df, timeframe)
@@ -691,17 +868,21 @@ def load_backtest_data(ticker: str, timeframe: str = "1d") -> pd.DataFrame:
     except Exception:
         return pd.DataFrame()
 
+
 # ========== SCANNER ==========
-@st.cache_data(ttl=SCANNER_CACHE_TTL, max_entries=5)
+@st.cache_data(ttl=SCANNER_CACHE_TTL, max_entries=5, show_spinner=False)
 def scan_market_fast(tickers: List[str]) -> pd.DataFrame:
+    clean_tickers = list(dict.fromkeys([t for t in tickers if t]))
+    if not clean_tickers:
+        return pd.DataFrame()
     try:
-        all_data = yf.download(tickers, period="3mo", interval="1d", group_by="ticker",
+        all_data = yf.download(clean_tickers, period="3mo", interval="1d", group_by="ticker",
                                progress=False, threads=True)
         if all_data is None or all_data.empty:
             return pd.DataFrame()
         is_multi = isinstance(all_data.columns, pd.MultiIndex)
         rows = []
-        for ticker in tickers:
+        for ticker in clean_tickers:
             try:
                 if is_multi:
                     if ticker not in all_data.columns.get_level_values(0):
@@ -709,25 +890,51 @@ def scan_market_fast(tickers: List[str]) -> pd.DataFrame:
                     df = all_data[ticker].copy()
                 else:
                     df = all_data.copy()
-                df = df.dropna()
-                if len(df) < 20:
+                if 'Close' not in df.columns:
                     continue
-                close = df['Close'].squeeze()
-                rsi = ta.momentum.rsi(close, window=14).iloc[-1] if len(close) >= 14 else 50
-                sma20 = close.rolling(20).mean().iloc[-1]
-                score_val = (1 if rsi < 35 else 0) + (1 if close.iloc[-1] > sma20 else 0)
-                rows.append([ticker, round(rsi, 2), score_val])
+                close_raw = df['Close']
+                if isinstance(close_raw, pd.DataFrame):
+                    close_raw = close_raw.iloc[:, 0]
+                close = pd.to_numeric(close_raw, errors='coerce').dropna()
+                if len(close) < 20:
+                    continue
+
+                vol_series = df['Volume'] if 'Volume' in df.columns else pd.Series(0, index=df.index)
+                if isinstance(vol_series, pd.DataFrame):
+                    vol_series = vol_series.iloc[:, 0]
+                vol_series = pd.to_numeric(vol_series, errors='coerce').fillna(0)
+
+                rsi_series = ta.momentum.rsi(close, window=14) if len(close) >= 14 else pd.Series(50.0, index=close.index)
+                rsi = float(safe_last(rsi_series, 50.0))
+                sma20_series = close.rolling(20).mean()
+                sma20 = float(safe_last(sma20_series, float(close.iloc[-1])))
+                sma20_prev = float(sma20_series.iloc[-5]) if len(sma20_series) >= 5 and pd.notna(sma20_series.iloc[-5]) else sma20
+                last_c = float(close.iloc[-1])
+                prev_c = float(close.iloc[-2]) if len(close) >= 2 else last_c
+                chg_pct = ((last_c - prev_c) / prev_c * 100.0) if prev_c > 0 else 0.0
+
+                vol_ma = float(vol_series.rolling(20, min_periods=1).mean().iloc[-1]) if len(vol_series) > 0 else 0.0
+                vol_last = float(vol_series.iloc[-1]) if len(vol_series) > 0 else 0.0
+
+                score_val = (
+                    (1 if last_c > sma20 else 0)
+                    + (1 if sma20 > sma20_prev else 0)
+                    + (1 if (rsi < 35 or (45 <= rsi <= 68)) else 0)
+                    + (1 if (vol_ma > 0 and vol_last > vol_ma * 1.2) else 0)
+                )
+                rows.append([ticker, round(last_c, 2), round(chg_pct, 2), round(rsi, 2), score_val])
             except Exception:
                 continue
-        return pd.DataFrame(rows, columns=["Ticker", "RSI", "Score"])
-    except Exception as e:
-        st.error(f"Scanner error: {e}")
+        return pd.DataFrame(rows, columns=["Ticker", "Harga", "Chg (%)", "RSI", "Score"])
+    except Exception:
         return pd.DataFrame()
+
 
 # ========== INDIKATOR ==========
 def add_indicators(df: pd.DataFrame, timeframe: str = "1d") -> pd.DataFrame:
-    if df.empty:
+    if df is None or df.empty:
         return df
+    df = df.copy()
     close = df['Close']
     if 'Volume' in df.columns and has_volume(df['Volume']):
         volume = df['Volume']
@@ -823,9 +1030,11 @@ def add_indicators(df: pd.DataFrame, timeframe: str = "1d") -> pd.DataFrame:
     except Exception:
         df['ATR'] = np.nan
 
-    indicator_cols = ['SMA20', 'SMA50', 'RSI', 'MACD', 'MACD_signal',
-                      'Volume_MA', 'AD', 'CMF', 'BB_upper', 'BB_middle', 'BB_lower',
-                      'support', 'resistance', 'ATR', 'VWAP']
+    indicator_cols = [
+        'SMA20', 'SMA50', 'RSI', 'MACD', 'MACD_signal',
+        'Volume_MA', 'AD', 'CMF', 'BB_upper', 'BB_middle', 'BB_lower',
+        'support', 'resistance', 'ATR', 'VWAP'
+    ]
     for col in indicator_cols:
         if col in df.columns:
             df[col] = df[col].ffill()
@@ -837,6 +1046,7 @@ def add_indicators(df: pd.DataFrame, timeframe: str = "1d") -> pd.DataFrame:
         if col in df.columns:
             df[col] = df[col].fillna(0)
     return df
+
 
 # ========== RULE-BASED RAW SCORE ==========
 def calculate_rule_score_raw(df: pd.DataFrame, volume: pd.Series) -> float:
@@ -862,9 +1072,11 @@ def calculate_rule_score_raw(df: pd.DataFrame, volume: pd.Series) -> float:
     vol_bonus = 1.0 if (has_volume(volume) and vol_ma > 0 and vol > vol_ma) else 0.0
     return 0.65 * trend_score + 0.20 * meanrev_bonus + 0.15 * vol_bonus
 
+
 def calculate_ai_score(df: pd.DataFrame, volume: pd.Series) -> int:
     raw = calculate_rule_score_raw(df, volume)
     return int(round(raw * 5))
+
 
 # ========== MOMENTUM REWARD ==========
 def momentum_reward_score(df: pd.DataFrame, lookback: int = 20) -> float:
@@ -879,6 +1091,7 @@ def momentum_reward_score(df: pd.DataFrame, lookback: int = 20) -> float:
     magnitude = (recent_returns.mean() / std) if std > 0 else 0.0
     magnitude_norm = float(1.0 / (1.0 + np.exp(-magnitude)))
     return float(0.5 * freq + 0.5 * magnitude_norm)
+
 
 # ========== ML: FEATURE ENGINEERING ==========
 def extract_standardized_features(df: pd.DataFrame, volume: pd.Series) -> pd.DataFrame:
@@ -901,14 +1114,17 @@ def extract_standardized_features(df: pd.DataFrame, volume: pd.Series) -> pd.Dat
     features['volatility'] = close.pct_change().rolling(10).std()
     return features.replace([np.inf, -np.inf], 0).fillna(0)
 
+
 def build_ml_features(df: pd.DataFrame, volume: pd.Series) -> pd.DataFrame:
     return extract_standardized_features(df, volume)
+
 
 def create_labels(df: pd.DataFrame, forward_days: int = 5) -> pd.Series:
     future_return = df['Close'].shift(-forward_days) / df['Close'] - 1
     label = (future_return > 0).astype(int)
     label[future_return.isna()] = -1
     return label
+
 
 def train_ml_model(features: pd.DataFrame, labels: pd.Series):
     if not SKLEARN_AVAILABLE or len(features) < 50:
@@ -924,6 +1140,7 @@ def train_ml_model(features: pd.DataFrame, labels: pd.Series):
         return model
     except Exception:
         return None
+
 
 def train_ml_model_with_validation(features: pd.DataFrame, labels: pd.Series,
                                    forward_days: int = 5) -> Tuple[Any, Optional[float], int]:
@@ -949,6 +1166,7 @@ def train_ml_model_with_validation(features: pd.DataFrame, labels: pd.Series,
     except Exception:
         return None, None, len(features)
 
+
 @st.cache_data(ttl=CACHE_TTL, max_entries=20, show_spinner=False)
 def _cached_ml_predict(cache_sig: str, _features: pd.DataFrame, _labels: pd.Series,
                        forward_days: int) -> Dict[str, Any]:
@@ -973,6 +1191,7 @@ def _cached_ml_predict(cache_sig: str, _features: pd.DataFrame, _labels: pd.Seri
         return default_out
     return {"prob": prob, "val_acc": val_acc, "n_samples": n_samples, "status": "ok"}
 
+
 def get_ml_prediction_details(df: pd.DataFrame, volume: pd.Series, ticker: str,
                               timeframe: str = "1d") -> Dict[str, Any]:
     default_out = {"prob": 0.5, "val_acc": None, "n_samples": 0, "status": "insufficient"}
@@ -991,12 +1210,14 @@ def get_ml_prediction_details(df: pd.DataFrame, volume: pd.Series, ticker: str,
     st.session_state[cache_key] = {'sig': sig, 'prob': details['prob'], 'details': details}
     return details
 
+
 def ml_prediction_score(df: pd.DataFrame, volume: pd.Series, ticker: str,
-                         timeframe: str = "1d") -> float:
+                        timeframe: str = "1d") -> float:
     return get_ml_prediction_details(df, volume, ticker, timeframe=timeframe)["prob"]
 
+
 def get_global_ml_probability(ticker_df: pd.DataFrame, volume: pd.Series,
-                                global_model, feature_names) -> float:
+                              global_model, feature_names) -> float:
     if global_model is None or not feature_names:
         return 0.5
     features = extract_standardized_features(ticker_df, volume)
@@ -1008,9 +1229,12 @@ def get_global_ml_probability(ticker_df: pd.DataFrame, volume: pd.Series,
     except Exception:
         return 0.5
 
+
 # ========== SMART MONEY ==========
-def calculate_smart_money(df):
+def calculate_smart_money(df: pd.DataFrame) -> Tuple[int, str]:
     if df is None or df.empty or len(df) < 20:
+        return 0, "Data Tidak Cukup"
+    if 'Volume' not in df.columns or not has_volume(df['Volume']):
         return 0, "Data Tidak Cukup"
     score = 0
     if safe_last(df['CMF']) > 0:
@@ -1021,7 +1245,6 @@ def calculate_smart_money(df):
         score += 1
     if safe_last(df['Close']) > safe_last(df['SMA20']):
         score += 1
-    # NEW: konfirmasi VWAP — close di atas VWAP = akumulasi institusi
     vwap_val = safe_last(df['VWAP'], 0.0) if 'VWAP' in df.columns else 0.0
     if vwap_val > 0 and safe_last(df['Close']) > vwap_val:
         score += 1
@@ -1033,11 +1256,13 @@ def calculate_smart_money(df):
         status = "Distribution"
     return score, status
 
-def calculate_smart_money_score_normalized(df):
+
+def calculate_smart_money_score_normalized(df: pd.DataFrame) -> float:
     score, status = calculate_smart_money(df)
     if status == "Data Tidak Cukup":
         return 0.5
     return min(score / 5.0, 1.0)
+
 
 # ========== MACRO SCORE ==========
 def get_macro_score_normalized():
@@ -1049,7 +1274,8 @@ def get_macro_score_normalized():
     else:
         return 0.0
 
-@st.cache_data(ttl=CACHE_TTL, max_entries=10)
+
+@st.cache_data(ttl=CACHE_TTL, max_entries=10, show_spinner=False)
 def get_macro_data_async():
     empty = pd.Series(dtype=float)
     tickers = ["^JKSE", "USDIDR=X", "^IXIC"]
@@ -1060,6 +1286,7 @@ def get_macro_data_async():
         return empty, empty, empty
     if raw is None or raw.empty:
         return empty, empty, empty
+
     def _extract(ticker):
         try:
             if isinstance(raw.columns, pd.MultiIndex):
@@ -1076,12 +1303,16 @@ def get_macro_data_async():
             return s.dropna()
         except Exception:
             return empty
+
     return _extract("^JKSE"), _extract("USDIDR=X"), _extract("^IXIC")
 
-@st.cache_data(ttl=CACHE_TTL, max_entries=10)
+
+@st.cache_data(ttl=CACHE_TTL, max_entries=10, show_spinner=False)
 def get_macro_signal():
     try:
         ihsg, usd, nasdaq = get_macro_data_async()
+        if len(ihsg) == 0 and len(usd) == 0 and len(nasdaq) == 0:
+            return "Neutral", 1
         score = 0
         if len(ihsg) > 0 and safe_last(ihsg) > safe_mean(ihsg):
             score += 1
@@ -1098,11 +1329,12 @@ def get_macro_signal():
     except Exception:
         return "Neutral", 1
 
+
 @st.cache_data(ttl=3600, max_entries=10, show_spinner=False)
 def get_sector_rotation():
     compact_sectors = {
         "Bank": ["BBRI.JK", "BMRI.JK", "BBCA.JK"],
-        "Mining": ["ADRO.JK", "ANTM.JK"],
+        "Mining": ["ADRO.JK", "ANTM.JK", "MBMA.JK"],
         "Telco": ["TLKM.JK", "ISAT.JK"],
         "Consumer": ["ICBP.JK", "INDF.JK"],
         "Auto": ["ASII.JK"],
@@ -1152,13 +1384,14 @@ def get_sector_rotation():
     best = max(sector_perf, key=sector_perf.get)
     return best, sector_perf
 
+
 @st.cache_data(ttl=120, show_spinner=False)
 def get_portfolio_current_prices(tickers: Tuple[str, ...]) -> Dict[str, Optional[float]]:
     tickers_list = list(tickers)
     if not tickers_list:
         return {}
     try:
-        data = yf.download(tickers_list, period="1d", interval="1d",
+        data = yf.download(tickers_list, period="5d", interval="1d",
                            progress=False, auto_adjust=False,
                            group_by="ticker", threads=True)
         if data is None or data.empty:
@@ -1167,8 +1400,17 @@ def get_portfolio_current_prices(tickers: Tuple[str, ...]) -> Dict[str, Optional
         is_multi = isinstance(data.columns, pd.MultiIndex)
         for t in tickers:
             try:
-                sub = data[t] if is_multi else data
-                close = sub['Close'].dropna()
+                if is_multi:
+                    if t not in data.columns.get_level_values(0):
+                        out[t] = None
+                        continue
+                    sub = data[t]
+                else:
+                    sub = data
+                close = sub['Close']
+                if isinstance(close, pd.DataFrame):
+                    close = close.iloc[:, 0]
+                close = close.dropna()
                 if len(close) == 0:
                     out[t] = None
                 else:
@@ -1177,17 +1419,19 @@ def get_portfolio_current_prices(tickers: Tuple[str, ...]) -> Dict[str, Optional
             except Exception:
                 out[t] = None
         return out
-    except Exception as e:
-        st.error(f"Error fetching portfolio prices: {e}")
+    except Exception:
         return {t: None for t in tickers}
+
 
 # ========== BACKTEST ==========
 def backtest_strategy(df, initial_capital=1000000, rsi_buy=35, rsi_sell=70,
-                      sma_period=20, buy_comm=0.0015, sell_comm=0.0025,
+                      sma_period=20, buy_comm=BUY_FEE_IDX, sell_comm=SELL_FEE_IDX,
                       strategy_mode="mean_reversion", use_next_open=True):
-    if df.empty or len(df) < 50:
+    if df is None or df.empty or len(df) < 50:
         return None
-    df = df.copy()
+    df = df.dropna(subset=['Close']).copy()
+    if len(df) < 50:
+        return None
     df['sma'] = df['Close'].rolling(sma_period).mean()
     df['rsi'] = ta.momentum.rsi(df['Close'], window=14)
     df['sma'] = df['sma'].fillna(df['Close'])
@@ -1257,7 +1501,7 @@ def backtest_strategy(df, initial_capital=1000000, rsi_buy=35, rsi_sell=70,
         running_max = np.maximum.accumulate(eq)
         with np.errstate(divide='ignore', invalid='ignore'):
             drawdowns = np.where(running_max > 0, (eq - running_max) / running_max, 0.0)
-        mdd = float(drawdowns.min() * 100)
+        mdd = float(np.nanmin(drawdowns) * 100)
     else:
         mdd = 0.0
     if realized_pnls:
@@ -1287,6 +1531,7 @@ def backtest_strategy(df, initial_capital=1000000, rsi_buy=35, rsi_sell=70,
         'realized_pnls': realized_pnls,
     }
 
+
 @st.cache_data(ttl=1800, max_entries=15, show_spinner=False)
 def get_multi_timeframe_trend(ticker):
     mtf_period = "2y" if IS_CLOUD else DATA_PERIOD
@@ -1294,6 +1539,7 @@ def get_multi_timeframe_trend(ticker):
     daily = base_df
     weekly = _resample_ohlcv(base_df, "1wk")
     monthly = _resample_ohlcv(base_df, "1mo")
+
     def trend(df):
         if df.empty or len(df) < 20:
             return "Neutral"
@@ -1308,11 +1554,13 @@ def get_multi_timeframe_trend(ticker):
         elif last_c < last_s:
             return "Bearish"
         return "Neutral"
+
     return {
         "Daily": trend(daily),
         "Weekly": trend(weekly),
         "Monthly": trend(monthly)
     }
+
 
 def get_all_signals(df, volume, ticker):
     ai_score = calculate_ai_score(df, volume)
@@ -1324,14 +1572,12 @@ def get_all_signals(df, volume, ticker):
         confidence += 15
     elif smart_status == "Distribution":
         confidence -= 15
-    elif smart_status == "Data Tidak Cukup":
-        confidence = max(0, confidence - 10)
     if macro_status == "Risk ON":
         confidence += 10
     elif macro_status == "Risk OFF":
         confidence -= 10
     ticker_sector = get_ticker_sector(ticker)
-    if ticker_sector is not None and ticker_sector == best_sector:
+    if ticker_sector is not None and best_sector != "Neutral" and ticker_sector == best_sector:
         confidence += 5
     confidence = max(0, min(80, confidence))
     confidence = int(round(confidence * 100 / 80))
@@ -1345,6 +1591,7 @@ def get_all_signals(df, volume, ticker):
         'confidence': confidence
     }
 
+
 def weighted_decision_engine(df, volume, ticker, timeframe="1d"):
     signals = get_all_signals(df, volume, ticker)
     tech_score = signals['ai_score'] / 5
@@ -1353,7 +1600,7 @@ def weighted_decision_engine(df, volume, ticker, timeframe="1d"):
     macro_map = {"Risk ON": 1, "Neutral": 0.5, "Risk OFF": 0}
     macro_score = macro_map.get(signals['macro_status'], 0.5)
     ticker_sector = get_ticker_sector(ticker)
-    if ticker_sector is None:
+    if ticker_sector is None or signals['best_sector'] == "Neutral":
         sector_score = 0.5
     elif ticker_sector == signals['best_sector']:
         sector_score = 1.0
@@ -1387,9 +1634,10 @@ def weighted_decision_engine(df, volume, ticker, timeframe="1d"):
     )
     return round(final_score * 100, 2)
 
+
 # ========== ENSEMBLE AI SCORE ==========
 def ensemble_ai_score(df: pd.DataFrame, volume: pd.Series, ticker: str,
-                       timeframe: str = "1d") -> Tuple[float, Dict]:
+                      timeframe: str = "1d") -> Tuple[float, Dict]:
     rule_score = calculate_rule_score_raw(df, volume)
     if st.session_state.global_ml_model is not None:
         ml_prob = get_global_ml_probability(
@@ -1414,10 +1662,13 @@ def ensemble_ai_score(df: pd.DataFrame, volume: pd.Series, ticker: str,
     }
     return final, breakdown
 
+
 # ========== PORTFOLIO OPTIMIZER HELPERS ==========
-@st.cache_data(ttl=1800, max_entries=5)
+@st.cache_data(ttl=1800, max_entries=5, show_spinner=False)
 def get_portfolio_returns(tickers_tuple: Tuple[str, ...], period: str = "1y"):
     tickers = list(tickers_tuple)
+    if not tickers:
+        return pd.DataFrame()
     try:
         data = yf.download(tickers, period=period, interval="1d",
                            progress=False, auto_adjust=False)
@@ -1435,7 +1686,11 @@ def get_portfolio_returns(tickers_tuple: Tuple[str, ...], period: str = "1y"):
         close_data = close_data.to_frame()
     if close_data.empty:
         return pd.DataFrame()
+    close_data = close_data.dropna(axis=1, how='all')
+    if close_data.empty or len(close_data.columns) < 2:
+        return pd.DataFrame()
     return close_data.pct_change().dropna()
+
 
 def _calc_sharpe_components(weights, mean_returns, cov_matrix, risk_free_rate: float = 0.0):
     port_return = float(np.sum(mean_returns * weights) * 252)
@@ -1444,12 +1699,15 @@ def _calc_sharpe_components(weights, mean_returns, cov_matrix, risk_free_rate: f
     sharpe = (port_return - risk_free_rate) / port_vol if port_vol > 0 else 0.0
     return port_return, port_vol, sharpe
 
+
 def portfolio_statistics(weights, returns, cov_matrix, risk_free_rate: float = 0.0):
     return _calc_sharpe_components(weights, returns.mean().values, np.asarray(cov_matrix), risk_free_rate)
+
 
 def negative_sharpe(weights, mean_returns, cov_matrix, risk_free_rate: float = 0.0):
     _, _, sharpe = _calc_sharpe_components(weights, mean_returns, cov_matrix, risk_free_rate)
     return -sharpe
+
 
 def optimize_portfolio(returns, max_weight: float = 1.0, risk_free_rate: float = 0.0):
     n_assets = len(returns.columns)
@@ -1466,31 +1724,91 @@ def optimize_portfolio(returns, max_weight: float = 1.0, risk_free_rate: float =
     )
     return result.x if result.success else init_weights
 
+
+def compute_bounded_stoploss(ref_price: float, support: float, ticker: str,
+                             atr_display: float) -> Tuple[float, str]:
+    """
+    Menghitung Stop Loss yang patuh batas minimum harga saham BEI (Rp50 untuk
+    saham reguler > Rp50) dan batas risiko maksimal (15% dari harga acuan),
+    sehingga ATR ekstrem tidak menghasilkan SL tidak realistis.
+    """
+    if ref_price <= 0:
+        return 0.0, "Harga tidak valid"
+
+    idx_stock = is_idx_stock(ticker)
+    idx_min = IDX_MIN_PRICE if (idx_stock and ref_price > IDX_MIN_PRICE) else (1.0 if idx_stock else 0.01)
+    pct_floor = ref_price * (1.0 - MAX_SL_DISTANCE_PCT)
+    raw_floor = max(idx_min, pct_floor)
+    min_sl_floor = round_idx_tick(raw_floor, ticker, mode="ceil")
+    if min_sl_floor >= ref_price:
+        tick = get_idx_tick_size(ref_price) if idx_stock else 0.01
+        min_sl_floor = max(idx_min if idx_min < ref_price else 0.0, round_idx_tick(ref_price - tick, ticker, mode="floor"))
+
+    stoploss = 0.0
+    sl_method = ""
+
+    cap_label = (
+        f"Max-Risk Cap ({MAX_SL_DISTANCE_PCT*100:.0f}% / min BEI Rp{IDX_MIN_PRICE:.0f})"
+        if (idx_stock and ref_price > IDX_MIN_PRICE)
+        else f"Max-Risk Cap ({MAX_SL_DISTANCE_PCT*100:.0f}%)"
+    )
+
+    if atr_display > 0:
+        sl_atr = round_idx_tick(ref_price - ATR_STOP_MULT * atr_display, ticker, mode="floor")
+        if min_sl_floor <= sl_atr < ref_price:
+            stoploss = sl_atr
+            sl_method = f"ATR-based (Entry − {ATR_STOP_MULT:.0f}×ATR)"
+        else:
+            sl_sup = round_idx_tick(support * 0.97, ticker, mode="floor") if support > 0 else 0.0
+            if min_sl_floor <= sl_sup < ref_price:
+                stoploss = sl_sup
+                sl_method = "Support-based (SL ATR terlalu lebar >15% / < Rp50)"
+            else:
+                stoploss = min_sl_floor
+                sl_method = cap_label
+    else:
+        sl_sup = round_idx_tick(support * 0.97, ticker, mode="floor") if support > 0 else 0.0
+        if min_sl_floor <= sl_sup < ref_price:
+            stoploss = sl_sup
+            sl_method = "Fallback support-based (ATR tidak tersedia)"
+        else:
+            stoploss = min_sl_floor
+            sl_method = cap_label
+
+    if stoploss >= ref_price and ref_price > 0:
+        tick = get_idx_tick_size(ref_price) if idx_stock else 0.01
+        stoploss = max(0.0, round_idx_tick(ref_price - tick, ticker, mode="floor"))
+    return float(stoploss), sl_method
+
+
 def calculate_trade_plan(df: pd.DataFrame, ticker: str, atr_display: float) -> Dict[str, Any]:
     price = safe_last(df['Close'])
     support = safe_last(df['support'], price * 0.95)
     resistance = safe_last(df['resistance'], price * 1.05)
-    entry = round_idx_tick((support + price) / 2, ticker, mode="nearest")
-    if atr_display > 0:
-        sl_atr = entry - ATR_STOP_MULT * atr_display
-        if 0 < sl_atr < entry:
-            stoploss = round_idx_tick(sl_atr, ticker, mode="floor")
-            sl_method = f"ATR-based (Entry − {ATR_STOP_MULT:.0f}×ATR)"
-        else:
-            stoploss = round_idx_tick(support * 0.97, ticker, mode="floor")
-            sl_method = "Fallback support-based (SL ATR tidak valid)"
+
+    breakdown_note = ""
+    if support > 0 and price < support:
+        entry = round_idx_tick(price, ticker, mode="nearest")
+        breakdown_note = "⚠️ Harga saat ini di bawah support — area beli disesuaikan ke harga pasar; tunggu konfirmasi pantulan."
     else:
-        stoploss = round_idx_tick(support * 0.97, ticker, mode="floor")
-        sl_method = "Fallback support-based (ATR tidak tersedia)"
+        entry = round_idx_tick((support + price) / 2, ticker, mode="nearest")
+
+    stoploss, sl_method = compute_bounded_stoploss(entry, support, ticker, atr_display)
+
     target1 = round_idx_tick(resistance, ticker, mode="floor")
-    plan_note = ""
+    plan_note = breakdown_note
     if resistance > 0 and price >= resistance * 0.98:
         if entry >= target1:
-            proj_step = (ATR_STOP_MULT * atr_display) if atr_display > 0 else (entry * 0.05)
+            proj_step = min(entry * MAX_SL_DISTANCE_PCT * 2, ATR_STOP_MULT * atr_display) if atr_display > 0 else (entry * 0.05)
+            proj_step = max(proj_step, entry * 0.05)
             target1 = round_idx_tick(entry + proj_step, ticker, mode="ceil")
-            plan_note = "⚠️ Harga sudah menembus resistance — TP 1 memakai proyeksi breakout (2×ATR / +5%). Waspadai false breakout."
-        else:
+            plan_note = "⚠️ Harga sudah menembus resistance — TP 1 memakai proyeksi breakout. Waspadai false breakout."
+        elif not plan_note:
             plan_note = "⚠️ Harga sudah dekat resistance (≥98%) — R:R cenderung ketat; pertimbangkan tunggu pullback atau konfirmasi breakout."
+    elif target1 <= entry:
+        proj_step = max(entry * 0.05, (entry - stoploss) * 2.0)
+        target1 = round_idx_tick(entry + proj_step, ticker, mode="ceil")
+
     risk_per_share = entry - stoploss
     reward = target1 - entry
     rr = reward / risk_per_share if risk_per_share > 0 else 0.0
@@ -1501,12 +1819,14 @@ def calculate_trade_plan(df: pd.DataFrame, ticker: str, atr_display: float) -> D
         "sl_method": sl_method, "note": plan_note,
     }
 
+
 # ========== QUERY PARAMS COMPAT ==========
 def _get_ticker_qp(default):
     try:
         return st.query_params.get("ticker", default)
     except AttributeError:
         return st.experimental_get_query_params().get("ticker", [default])[0]
+
 
 def _set_ticker_qp(value):
     try:
@@ -1516,6 +1836,7 @@ def _set_ticker_qp(value):
         if st.experimental_get_query_params().get("ticker", [None])[0] != value:
             st.experimental_set_query_params(ticker=value)
 
+
 # ========== SIDEBAR ==========
 with st.sidebar:
     st.markdown("# 📊 Smart Market Dashboard")
@@ -1523,7 +1844,7 @@ with st.sidebar:
         st.info("☁️ **Mode Cloud** - Performa optimal. Model ML menggunakan data per ticker.")
     url_ticker = _get_ticker_qp(DEFAULT_TICKER)
     ticker_input = st.text_input("Ticker", value=url_ticker,
-                                 help="Contoh: BBCA, BBRI, ASII, atau ^JKSE untuk IHSG.")
+                                 help="Contoh: BBCA, BBRI, MBMA, ASII, atau ^JKSE untuk IHSG.")
     ticker = fix_ticker(ticker_input)
     if not ticker:
         st.caption(f"Ticker kosong — menggunakan default `{DEFAULT_TICKER}`.")
@@ -1532,15 +1853,20 @@ with st.sidebar:
         _set_ticker_qp(ticker)
     if ticker != ticker_input.strip().upper():
         st.info(f"Format: {ticker}")
-    if st.session_state._last_ticker != ticker:
+    timeframe = st.selectbox("Timeframe", list(TIMEFRAMES.keys()))
+    if st.session_state._last_ticker != ticker or st.session_state._last_timeframe != timeframe:
+        ticker_changed = st.session_state._last_ticker != ticker
         st.session_state._last_ticker = ticker
+        st.session_state._last_timeframe = timeframe
         st.session_state.last_resistance = None
         st.session_state.last_breakout_notify_time = None
         st.session_state.last_volume_notify_time = None
-        st.session_state.pop('risk_pct_input_widget', None)
-        st.session_state.pop('_ai_risk_pct', None)
-        st.session_state.pop('_ai_risk_note', None)
-    timeframe = st.selectbox("Timeframe", list(TIMEFRAMES.keys()))
+        if ticker_changed:
+            st.session_state.pop('risk_pct_input_widget', None)
+            st.session_state.pop('_ai_risk_pct', None)
+            st.session_state.pop('_ai_risk_note', None)
+        st.session_state.pop('sl_atr_input', None)
+        st.session_state.pop('sl_manual_input', None)
     st.markdown("### ⚙️ Pengaturan Alert")
     st.slider("Volume spike multiplier", 1.0, 5.0, step=0.1, key="user_volume_spike_threshold")
     st.number_input("Breakout cooldown (jam)", 1, 72, key="user_breakout_cooldown_hours")
@@ -1577,7 +1903,7 @@ with st.spinner("Memuat data..."):
     data = load_data(ticker, TIMEFRAMES[timeframe])
 
 if data.empty or len(data) < 5:
-    st.warning(f"Data tidak cukup untuk {ticker} (minimal 5 periode).")
+    st.warning(f"Data tidak cukup untuk {ticker} (minimal 5 periode) atau Yahoo Finance sedang tidak merespons.")
     st.stop()
 
 data = add_indicators(data, timeframe)
@@ -1641,7 +1967,10 @@ else:
 
 atr_help_text = "Average True Range — ukuran volatilitas. Dipakai untuk filter breakout & stop loss."
 if atr_display_str == "N/A":
-    atr_help_text += f" ⚠️ Belum tersedia ({len(data)} bar < 14 minimum untuk ATR)."
+    if len(data) < 14:
+        atr_help_text += f" ⚠️ Belum tersedia ({len(data)} bar < 14 minimum untuk ATR)."
+    else:
+        atr_help_text += " ⚠️ ATR belum terbentuk (pergerakan harga datar/kurang bar aktif)."
 
 col1, col2, col3, col4 = st.columns(4)
 col1.metric("Harga Terakhir", format_price(last_close, ticker, with_currency=False), f"{change_pct:.2f}%", delta_color="normal")
@@ -1655,12 +1984,16 @@ if fund_summary:
         if val is None or (isinstance(val, float) and pd.isna(val)):
             return "N/A"
         return f"{val:.2f}{suffix}" if not is_pct else f"{val:.2f}%"
+
     per_txt = _fmt_metric(fund_summary.get("PER"), "x")
     pbv_txt = _fmt_metric(fund_summary.get("PBV"), "x")
     mcap_val = fund_summary.get("MarketCap")
     mcap_t = f"Rp {mcap_val/1e12:.2f} T" if (mcap_val is not None and not pd.isna(mcap_val)) else "N/A"
     div_txt = _fmt_metric(fund_summary.get("DivYield"), "%", is_pct=True)
-    st.caption(f"🏢 **Fundamental:** PER: `{per_txt}` | PBV: `{pbv_txt}` | Market Cap: `{mcap_t}` | Div. Yield: `{div_txt}`")
+    fx_tag = ""
+    if fund_summary.get("FXAdjusted"):
+        fx_tag = f" _(disesuaikan kurs {fund_summary.get('FinancialCurrency')}/{fund_summary.get('TradeCurrency')})_"
+    st.caption(f"🏢 **Fundamental:** PER: `{per_txt}` | PBV: `{pbv_txt}` | Market Cap: `{mcap_t}` | Div. Yield: `{div_txt}`{fx_tag}")
 else:
     st.caption("🏢 **Fundamental:** `N/A` (indeks atau data Yahoo tidak tersedia)")
 
@@ -1679,7 +2012,7 @@ else:
     cmf_status = "Akumulasi" if cmf_val > 0.05 else "Distribusi" if cmf_val < -0.05 else "Netral"
 ad_val_str = format_compact_number(ad_val) if has_volume(volume) else "N/A"
 cmf_val_str = f"{cmf_val:.3f}" if has_volume(volume) else "N/A"
-vwap_hdr_str = f"{vwap_val_hdr:.2f}" if vwap_val_hdr > 0 else "N/A"
+vwap_hdr_str = f"{vwap_val_hdr:.2f}" if (vwap_val_hdr > 0 and has_volume(volume)) else "N/A"
 st.markdown(f"""
 <div style="background-color: rgba(128, 128, 128, 0.12); border: 1px solid rgba(128, 128, 128, 0.25); padding: 10px 14px; border-radius: 10px; margin-bottom: 10px;">
     <b>📊 A/D (Slope 5 bar):</b> {ad_status} ({ad_val_str}) &nbsp;&nbsp;|&nbsp;&nbsp;
@@ -1704,7 +2037,6 @@ fund_adj_main, fund_msg_main = evaluate_fundamental_adjustment(fund_summary)
 reg_main = detect_market_regime(data)
 regime_adj_main = reg_main["adj"]
 
-# ===== NEW: Bull trap detection & penalty =====
 trap_info_main = detect_upper_wick_trap(data)
 trap_adj_main = -5.0 if trap_info_main.get("is_trap") else 0.0
 
@@ -1717,6 +2049,7 @@ xai_reasons_main = generate_xai_explanation(
     fund_adj=fund_adj_main, regime_adj=regime_adj_main, trap_adj=trap_adj_main
 )
 mtf_main = get_multi_timeframe_trend(ticker)
+news_items_main = get_indo_stock_news(ticker) if not is_index_ticker(ticker) else []
 
 st.session_state['_ai_risk_pct'] = float(dyn_risk_main)
 st.session_state['_ai_risk_note'] = sizing_note_main
@@ -1741,14 +2074,13 @@ with tab0:
             )
     if corp_event_msg:
         st.warning(corp_event_msg)
-    # NEW: Bull trap warning
     if trap_info_main.get("is_trap"):
         st.error(
             f"🚨 **BULL TRAP TERDETEKSI:** Upper wick **{trap_info_main['upper_wick_pct']:.0f}%** "
             f"dari range candle" +
             (f" + volume spike **{trap_info_main['volume_ratio']:.1f}x**" if trap_info_main.get('volume_ratio', 0) >= 1.5 else "") +
-            (f" di dekat resistance" if trap_info_main.get('near_resistance') else "") +
-            f" → skor dikurangi **-5%**. Hindari membeli di pucuk pantulan; tunggu konfirmasi close kuat di atas resistance."
+            (" di dekat resistance" if trap_info_main.get('near_resistance') else "") +
+            " → skor dikurangi **-5%**. Hindari membeli di pucuk pantulan; tunggu konfirmasi close kuat di atas resistance."
         )
     c_v1, c_v2, c_v3 = st.columns([1.2, 1.2, 1.6])
     with c_v1:
@@ -1778,13 +2110,14 @@ with tab0:
     tp_delta_fmt = f"+{max(0.0, tp_0 - entry_0):,.0f}{unit_suffix}" if is_idx_stock(ticker) else f"+{max(0.0, tp_0 - entry_0):,.2f}{unit_suffix}"
     cp1, cp2, cp3, cp4 = st.columns(4)
     cp1.metric("🎯 Area Beli (Entry)", format_price(entry_0, ticker))
-    cp2.metric("🛑 Batas Rugi (Stop Loss)", format_price(sl_0, ticker), delta=delta_fmt, delta_color="inverse")
+    cp2.metric("🛑 Batas Rugi (Stop Loss)", format_price(sl_0, ticker), delta=delta_fmt, delta_color="inverse", help=plan_0["sl_method"])
     cp3.metric("💰 Target Jual (TP 1)", format_price(tp_0, ticker), delta=tp_delta_fmt)
     cp4.metric("⚖️ Risk : Reward", f"1 : {rr_0:.2f}", delta="Ideal (>1:2)" if rr_0 >= 2 else "Ketat (<1:2)")
+    st.caption(f"Metode Stop Loss: {plan_0['sl_method']}")
     if plan_0.get("note"):
         st.caption(plan_0["note"])
     if is_index_ticker(ticker):
-        st.info("ℹ️ Ticker ini adalah **indeks pasar** (tidak bisa dibeli langsung dalam Lot). Masukkan kode saham BEI seperti `BBCA`, `BBRI`, atau `TLKM` untuk menghitung Lot & mencatat ke Portfolio.")
+        st.info("ℹ️ Ticker ini adalah **indeks pasar** (tidak bisa dibeli langsung dalam Lot). Masukkan kode saham BEI seperti `BBCA`, `BBRI`, `MBMA`, atau `TLKM` untuk menghitung Lot & mencatat ke Portfolio.")
     else:
         st.subheader("🧮 Hitung Jumlah Lot Aman (Otomatis)")
         ck1, ck2 = st.columns([1, 2])
@@ -1794,30 +2127,33 @@ with tab0:
         with ck2:
             st.info(f"🤖 **Alokasi Risiko AI:** {sizing_note_main}")
             if risk_per_share_0 > 0 and entry_0 > 0:
+                fee_mult = (1.0 + BUY_FEE_IDX) if is_idx_stock(ticker) else 1.0
                 max_loss_rp = modal_quick * (dyn_risk_main / 100.0)
                 rec_shares = int(max_loss_rp / risk_per_share_0)
                 rec_lots = rec_shares // 100
-                total_buy_rp = rec_lots * 100 * entry_0
+                total_buy_rp = rec_lots * 100 * entry_0 * fee_mult
                 if total_buy_rp > modal_quick:
-                    rec_lots = int(modal_quick // (entry_0 * 100))
-                    total_buy_rp = rec_lots * 100 * entry_0
+                    rec_lots = int(modal_quick // (entry_0 * 100 * fee_mult))
+                    total_buy_rp = rec_lots * 100 * entry_0 * fee_mult
                 st.success(
                     f"✅ **Maksimal Beli Aman:** **{rec_lots:,} Lot** ({rec_lots * 100:,} lembar) | "
-                    f"**Total Modal Terpakai:** {format_price(total_buy_rp, ticker)} | "
+                    f"**Total Modal (+Fee):** {format_price(total_buy_rp, ticker)} | "
                     f"**Maksimal Risiko Jika Kena SL:** {format_price(rec_lots * 100 * risk_per_share_0, ticker)}"
                 )
-                if rec_lots > 0 and is_idx_stock(ticker):
-                    if st.button("📥 Catat ke Portfolio (1 Klik)", use_container_width=True, type="primary", key="btn_save_port_tab0"):
-                        status_upsert = upsert_portfolio_position(
-                            ticker=ticker,
-                            entry_date=wib_today().strftime('%Y-%m-%d'),
-                            entry_price=float(entry_0),
-                            shares=int(rec_lots * 100)
-                        )
-                        if status_upsert == "averaged":
-                            st.toast(f"🔄 {ticker} +{rec_lots} Lot digabung (Average Price + Fee 0.15%)!", icon="💼")
-                        else:
-                            st.toast(f"✅ {ticker} {rec_lots} Lot dicatat ke Portfolio (+Fee 0.15%)!", icon="💼")
+                if rec_lots > 0 and is_idx_stock(ticker) and st.button(
+                    "📥 Catat ke Portfolio (1 Klik)", use_container_width=True,
+                    type="primary", key="btn_save_port_tab0"
+                ):
+                    status_upsert = upsert_portfolio_position(
+                        ticker=ticker,
+                        entry_date=wib_today().strftime('%Y-%m-%d'),
+                        entry_price=float(entry_0),
+                        shares=int(rec_lots * 100)
+                    )
+                    if status_upsert == "averaged":
+                        st.toast(f"🔄 {ticker} +{rec_lots} Lot digabung (Average Price + Fee 0.15%)!", icon="💼")
+                    else:
+                        st.toast(f"✅ {ticker} {rec_lots} Lot dicatat ke Portfolio (+Fee 0.15%)!", icon="💼")
             else:
                 st.warning("Jarak Entry dan Stop Loss terlalu rapat untuk menghitung lot.")
     with st.expander("🧠 Alasan Lengkap & Konfirmasi Multi-Timeframe", expanded=True):
@@ -1827,6 +2163,13 @@ with tab0:
             f"🧭 **Tren Multi-Timeframe:** Daily `{mtf_main['Daily']}` | Weekly `{mtf_main['Weekly']}` | Monthly `{mtf_main['Monthly']}` &nbsp;|&nbsp; "
             f"🏦 **Smart Money:** `{sig_main['smart_status']} ({sig_main['smart_score']}/5)`"
         )
+    if not is_index_ticker(ticker):
+        with st.expander("📰 Radar Berita Saham Terkini (Google News ID)", expanded=False):
+            if news_items_main:
+                for item in news_items_main:
+                    st.markdown(f"- {item['sentiment']} [{item['title']}]({item['link']}) _{item['date']}_")
+            else:
+                st.caption("Tidak ada berita terbaru yang ditemukan dari sumber ekonomi Indonesia saat ini.")
 
 # ========== TAB 1: GRAFIK ==========
 with tab1:
@@ -1844,7 +2187,6 @@ with tab1:
         fig.add_trace(go.Scatter(x=chart_data.index, y=chart_data['BB_lower'], name="BB Lower", line=dict(dash='dot', width=1, color='gray'), showlegend=True), row=1, col=1)
     fig.add_trace(go.Scatter(x=chart_data.index, y=chart_data['support'], name="Support", line=dict(dash='dash', width=1), showlegend=True), row=1, col=1)
     fig.add_trace(go.Scatter(x=chart_data.index, y=chart_data['resistance'], name="Resistance", line=dict(dash='dash', width=1), showlegend=True), row=1, col=1)
-    # NEW: Rolling VWAP (20 bar)
     if 'VWAP' in chart_data.columns and chart_data['VWAP'].notna().any():
         fig.add_trace(go.Scatter(
             x=chart_data.index, y=chart_data['VWAP'], name="VWAP20",
@@ -1874,9 +2216,11 @@ with tab1:
         st.line_chart(data['CMF'].tail(100))
         st.caption("Chaikin Money Flow")
     with col_atr:
-        st.line_chart(data['ATR'].tail(100))
+        if 'ATR' in data.columns and data['ATR'].notna().any():
+            st.line_chart(data['ATR'].tail(100))
+        else:
+            st.info("Data ATR belum cukup (< 14 bar).")
         st.caption("ATR (14) — Volatilitas")
-    # NEW: VWAP chart
     if 'VWAP' in data.columns:
         st.subheader("VWAP (20 bar) vs Harga")
         vwap_chart = data[['Close', 'VWAP']].tail(100)
@@ -1896,7 +2240,7 @@ with tab2:
     if score_main >= 75:
         st.success("🚀 STRONG BUY SIGNAL")
     elif score_main >= 60:
-        st.info("🟡 BUY / HOLD")
+        st.info("🟡 BUY / CICIL")
     elif score_main >= 45:
         st.warning("⚠️ NEUTRAL / WAIT")
     else:
@@ -1910,7 +2254,6 @@ with tab2:
         )
     st.caption(fund_msg_main)
     st.info(reg_main["desc"])
-    # NEW: Bull trap info
     if trap_info_main.get("is_trap"):
         st.error(
             f"🚨 **BULL TRAP:** Upper wick {trap_info_main['upper_wick_pct']:.0f}% "
@@ -1935,13 +2278,13 @@ with tab2:
     with st.expander("Lihat Detail Komponen"):
         st.write("**Rule Engine:** Trend (Close>SMA20, SMA20>SMA50, MACD>Signal) + bonus RSI oversold + konfirmasi volume. RSI<30 & harga<SMA20 → di-blacklist (falling knife).")
         st.write("**ML Model:** RandomForest (max_depth=5, min_samples_leaf=5) dengan validasi holdout kronologis 80/20 + purge gap sesuai horizon forward_days untuk mencegah data leakage.")
-        st.write("**Smart Money:** CMF, AD trend, volume spike, harga vs SMA20, harga vs VWAP20 (5 cek — max skor 5).")
+        st.write("**Smart Money:** CMF, AD trend, volume spike, harga vs SMA20, harga vs VWAP20 (5 cek — max skor 5; otomatis netral jika tanpa volume).")
         st.write("**Macro:** IHSG trend, USD/IDR, Nasdaq.")
         st.write("**Momentum Reward:** Frekuensi hari naik + magnitude (Sharpe-like, sigmoid) dalam 20 hari terakhir.")
-        st.write("**Fundamental Adjustment:** PER ≤ 0 → -10%. PBV > 8 & ROE < 5% → -5%. PBV > 8 & ROE sehat → netral. PER ≤ 15 & PBV ≤ 2 → +5%.")
+        st.write("**Fundamental Adjustment:** PER/PBV otomatis disesuaikan kurs jika laporan keuangan memakai mata uang berbeda (misal USD vs IDR). PER ≤ 0 → -10%. PBV > 8 & ROE < 5% → -5%. Value (PER ≤ 15 & PBV ≤ 2) atau Growth Kuat (ROE ≥ 10% & Earnings/Revenue Growth tinggi) → +5% (+3% pertumbuhan moderat/PBV tinggi dengan growth kuat).")
         st.write("**Market Regime (ADX):** ADX ≥ 25 = +3%. 20 ≤ ADX < 25 = 0%. ADX < 20 = -4%.")
-        st.write("**Bull Trap Penalty:** Upper wick ≥ 50% dari range + (volume ≥ 1.5×MA ATAU harga ≥ 95% resistance) → **-5%**. Menghindari chase harga di pucuk breakout palsu.")
-        st.write("**Dynamic Position Sizing:** Skor ≥80 & Risk ON → 2% risiko. Skor ≥70 → 1.5%. Skor ≥60 → 1%. Skor <60 → 0.5%.")
+        st.write("**Bull Trap Penalty:** Upper wick ≥ 50% dari range + (volume ≥ 1.5×MA ATAU high ≥ 99% / close ≥ 98.5% resistance) → **-5%**. Menghindari chase harga di pucuk breakout palsu.")
+        st.write("**Dynamic Position Sizing:** Skor ≥80 & Risk ON → 2% risiko. Skor ≥70 (atau ≥80 non-Risk ON) → 1.5%. Skor ≥60 → 1%. Skor <60 → 0.5%.")
     st.divider()
     st.subheader("🎯 Risk Meter")
     returns = data['Close'].pct_change().dropna()
@@ -1967,16 +2310,22 @@ with tab2:
         sma20 = safe_last(data['SMA20'], close)
         macd = safe_last(data['MACD'], 0)
         macd_signal = safe_last(data['MACD_signal'], 0)
-        if rsi < 35: bull += 1
-        else: bear += 1
-        if close > sma20: bull += 1
-        else: bear += 1
-        if macd > macd_signal: bull += 1
-        else: bear += 1
+        if rsi < 35:
+            bull += 1
+        else:
+            bear += 1
+        if close > sma20:
+            bull += 1
+        else:
+            bear += 1
+        if macd > macd_signal:
+            bull += 1
+        else:
+            bear += 1
         total = bull + bear
         if total > 0:
-            bull_prob = (bull/total)*100
-            bear_prob = (bear/total)*100
+            bull_prob = (bull / total) * 100
+            bear_prob = (bear / total) * 100
         else:
             bull_prob = bear_prob = 50
         st.write(f"📈 Bullish: {bull_prob:.1f}% | 📉 Bearish: {bear_prob:.1f}%")
@@ -2038,8 +2387,6 @@ with tab2:
         entry = plan_2["entry"]
         stoploss = plan_2["stoploss"]
         target1 = plan_2["target1"]
-        risk_amount = plan_2["risk_per_share"]
-        reward = plan_2["reward"]
         rr = plan_2["rr"]
         sl_method = plan_2["sl_method"]
         col_e, col_s, col_t = st.columns(3)
@@ -2058,28 +2405,34 @@ with tab2:
         with col_ts:
             st.subheader("📈 Trend Score")
             trend_score = 0
-            if price > safe_last(data['SMA20']): trend_score += 1
-            if safe_last(data['SMA20']) > safe_last(data['SMA50']): trend_score += 1
-            if safe_last(data['RSI'], 50) > 50: trend_score += 1
+            if price > safe_last(data['SMA20']):
+                trend_score += 1
+            if safe_last(data['SMA20']) > safe_last(data['SMA50']):
+                trend_score += 1
+            if safe_last(data['RSI'], 50) > 50:
+                trend_score += 1
             st.write(f"Trend Score: {trend_score}/3")
         with col_bs2:
             st.subheader("🔥 Breakout Strength")
-            bs2 = breakout_status(data)
-            if bs2['state'] == "confirmed":
-                st.success(f"✅ CONFIRMED (+{bs2['excess_pct']:.2f}%, threshold {bs2['threshold']:.2f})")
-            elif bs2['state'] == "bull_trap":
-                st.error(f"🚨 BULL TRAP! Upper wick {bs2.get('upper_wick_pct', 0):.0f}% | Vol {bs2.get('volume_ratio', 0):.1f}x")
-            elif bs2['state'] == "pending":
-                req_pct2 = (bs2['threshold'] / bs2['resistance'] * 100) if bs2.get('resistance', 0) > 0 else 0.0
-                st.warning(f"⚠️ Belum terkonfirmasi (+{bs2['excess_pct']:.2f}%, butuh ≥ {req_pct2:.2f}% / {bs2['threshold']:.2f})")
+            if bs['state'] == "confirmed":
+                st.success(f"✅ CONFIRMED (+{bs['excess_pct']:.2f}%, threshold {bs['threshold']:.2f})")
+            elif bs['state'] == "bull_trap":
+                st.error(f"🚨 BULL TRAP! Upper wick {bs.get('upper_wick_pct', 0):.0f}% | Vol {bs.get('volume_ratio', 0):.1f}x")
+            elif bs['state'] == "pending":
+                req_pct2 = (bs['threshold'] / bs['resistance'] * 100) if bs.get('resistance', 0) > 0 else 0.0
+                st.warning(f"⚠️ Belum terkonfirmasi (+{bs['excess_pct']:.2f}%, butuh ≥ {req_pct2:.2f}% / {bs['threshold']:.2f})")
             else:
                 st.write("No Breakout")
         st.subheader("🧠 FINAL GOD SIGNAL")
         god_score = 0
-        if rr > 2: god_score += 1
-        if trend_score >= 2: god_score += 1
-        if safe_last(data['RSI'], 50) < 70: god_score += 1
-        if price > safe_last(data['SMA20']): god_score += 1
+        if rr > 2:
+            god_score += 1
+        if trend_score >= 2:
+            god_score += 1
+        if safe_last(data['RSI'], 50) < 70:
+            god_score += 1
+        if price > safe_last(data['SMA20']):
+            god_score += 1
         if god_score >= 3:
             st.success("🚀 GOD MODE BUY")
         elif god_score == 2:
@@ -2109,7 +2462,7 @@ with tab2:
         elif smart_status == "Distribution":
             st.error("⚠️ Smart Money Distributing")
         elif smart_status == "Data Tidak Cukup":
-            st.warning("⚠️ Data historis kurang (<20 baris). Smart Money tidak dapat dihitung andal.")
+            st.warning("⚠️ Data historis kurang (<20 baris) atau tanpa volume. Smart Money netral.")
         else:
             st.info("Sideways / Neutral")
         st.subheader("🌍 Macro Market Filter")
@@ -2166,7 +2519,7 @@ with tab3:
         ],
         "Tambang, Energi & Komoditas": [
             "ADRO.JK", "PTBA.JK", "ITMG.JK", "ANTM.JK", "MDKA.JK",
-            "INCO.JK", "AMMN.JK", "MEDC.JK", "PGAS.JK", "UNTR.JK"
+            "MBMA.JK", "INCO.JK", "AMMN.JK", "MEDC.JK", "PGAS.JK", "UNTR.JK"
         ],
         "Consumer & Telco": [
             "ICBP.JK", "INDF.JK", "UNVR.JK", "KLBF.JK", "MYOR.JK",
@@ -2182,10 +2535,10 @@ with tab3:
         if selected_preset == "Custom (Ketik Sendiri)":
             custom_input = st.text_input(
                 "Masukkan kode saham (pisahkan dengan koma)",
-                value="BBCA, BBRI, BMRI, BBNI, AMMN, BREN, ADRO, ANTM",
+                value="BBCA, BBRI, BMRI, BBNI, AMMN, MBMA, ADRO, ANTM",
                 help="Ketik kode tanpa .JK (otomatis ditambah)."
             )
-            raw_custom = [fix_ticker(t) for t in custom_input.split(",") if t.strip()]
+            raw_custom = list(dict.fromkeys([fix_ticker(t) for t in custom_input.split(",") if fix_ticker(t)]))
             if len(raw_custom) > 15:
                 st.warning("⚠️ Maksimal 15 saham per scan agar hemat RAM & tidak diblokir Yahoo Finance.")
             scan_tickers = raw_custom[:15]
@@ -2204,11 +2557,11 @@ with tab3:
             with st.spinner(f"Memindai {len(scan_tickers)} saham..."):
                 scan_df = scan_market_fast(scan_tickers)
             if not scan_df.empty:
-                st.dataframe(scan_df.sort_values(by=["Score", "RSI"], ascending=[False, True]),
-                             use_container_width=True, hide_index=True)
+                st.caption("Skor (0–4): Close>SMA20 (+1), SMA20 naik (+1), RSI sehat/oversold (+1), Volume >1.2x MA (+1).")
+                sorted_scan = scan_df.sort_values(by=["Score", "RSI"], ascending=[False, True])
+                st.dataframe(sorted_scan, use_container_width=True, hide_index=True)
                 st.subheader("🎯 TOP 5 BUY")
-                top5 = scan_df.sort_values(by=["Score", "RSI"], ascending=[False, True]).head(5)
-                st.dataframe(top5, use_container_width=True, hide_index=True)
+                st.dataframe(sorted_scan.head(5), use_container_width=True, hide_index=True)
             else:
                 st.warning("Tidak ada data yang berhasil ditarik. Coba ulangi beberapa saat lagi.")
 
@@ -2226,8 +2579,8 @@ with tab4:
         with col_t4:
             lots_entry = st.number_input("Jumlah Lot (1 Lot = 100 lbr)", min_value=1, step=1)
         if st.button("Simpan Posisi"):
-            if ticker_entry and entry_price > 0 and lots_entry > 0:
-                clean_t = fix_ticker(ticker_entry)
+            clean_t = fix_ticker(ticker_entry)
+            if clean_t and entry_price > 0 and lots_entry > 0:
                 status_up = upsert_portfolio_position(
                     ticker=clean_t,
                     entry_date=entry_date.strftime('%Y-%m-%d'),
@@ -2247,7 +2600,7 @@ with tab4:
         current_prices = get_portfolio_current_prices(unique_tickers)
         portfolio_df['Lot'] = (portfolio_df['shares'] // 100).astype(int)
         portfolio_df['current_price'] = portfolio_df['ticker'].map(current_prices)
-        net_sell_price = portfolio_df['current_price'] * (1.0 - 0.0025)
+        net_sell_price = portfolio_df['current_price'] * (1.0 - SELL_FEE_IDX)
         portfolio_df['unrealized_pnl'] = (net_sell_price - portfolio_df['entry_price']) * portfolio_df['shares']
         portfolio_df['pnl_pct'] = np.nan
         mask_pos = (portfolio_df['entry_price'] > 0) & portfolio_df['current_price'].notna()
@@ -2295,11 +2648,15 @@ with tab4:
                 required_cols = {'ticker', 'entry_date', 'entry_price', 'shares'}
                 if required_cols.issubset(loaded_df.columns):
                     clean_df = loaded_df[['ticker', 'entry_date', 'entry_price', 'shares']].copy()
+                    clean_df = clean_df.dropna(subset=['ticker'])
                     clean_df['ticker'] = clean_df['ticker'].astype(str).apply(fix_ticker)
+                    parsed_dates = pd.to_datetime(clean_df['entry_date'], errors='coerce')
+                    fallback_date_str = wib_today().strftime('%Y-%m-%d')
+                    clean_df['entry_date'] = parsed_dates.dt.strftime('%Y-%m-%d').fillna(fallback_date_str)
                     clean_df['entry_price'] = pd.to_numeric(clean_df['entry_price'], errors='coerce')
                     clean_df['shares'] = pd.to_numeric(clean_df['shares'], errors='coerce')
                     clean_df = clean_df.dropna(subset=['entry_price', 'shares'])
-                    clean_df = clean_df[(clean_df['ticker'] != '') & (clean_df['entry_price'] > 0) & (clean_df['shares'] > 0)]
+                    clean_df = clean_df[(clean_df['ticker'] != '') & (clean_df['entry_price'] > 0) & (clean_df['shares'] >= 1)]
                     clean_df['shares'] = clean_df['shares'].astype(int)
                     st.session_state.portfolio = clean_df.to_dict('records')
                     st.session_state['_last_uploaded_portfolio_id'] = file_uid
@@ -2311,11 +2668,17 @@ with tab4:
                 st.error(f"Gagal membaca CSV: {e}")
     st.divider()
     st.subheader("📐 Position Sizing Calculator")
-    atr_for_sl = atr_display
-    if atr_for_sl > 0 and last_close > ATR_STOP_MULT * atr_for_sl:
-        atr_sl_default = round_idx_tick(last_close - ATR_STOP_MULT * atr_for_sl, ticker, mode="floor")
-    else:
-        atr_sl_default = round_idx_tick(last_close * 0.97, ticker, mode="floor") if last_close else 0.0
+    support_ps = safe_last(data['support'], last_close * 0.95)
+    atr_sl_default, atr_sl_method = compute_bounded_stoploss(last_close, support_ps, ticker, atr_display)
+    manual_sl_default = round_idx_tick(
+        max(
+            IDX_MIN_PRICE if (is_idx_stock(ticker) and last_close > IDX_MIN_PRICE) else 0.01,
+            last_close * 0.97
+        ),
+        ticker,
+        mode="floor"
+    ) if last_close else 0.0
+
     col_cap, col_risk, col_sl = st.columns(3)
     with col_cap:
         capital = st.number_input("Modal (Rp)", min_value=0.0, value=100_000_000.0, step=10_000_000.0)
@@ -2324,8 +2687,10 @@ with tab4:
         ai_note = st.session_state.get('_ai_risk_note', '')
         if 'risk_pct_input_widget' not in st.session_state:
             st.session_state['risk_pct_input_widget'] = float(ai_risk) if ai_risk else 2.0
+
         def _apply_ai_risk():
             st.session_state['risk_pct_input_widget'] = float(st.session_state['_ai_risk_pct'])
+
         risk_percent = st.number_input(
             "Risiko per Trade (%)", min_value=0.0, max_value=100.0, step=0.5,
             key="risk_pct_input_widget",
@@ -2338,17 +2703,23 @@ with tab4:
         else:
             st.caption("🤖 Rekomendasi risiko AI belum tersedia.")
     with col_sl:
-        use_atr_sl = st.checkbox(f"Gunakan ATR-based SL (Entry − {ATR_STOP_MULT:.0f}×ATR)",
-                                 value=(atr_for_sl > 0),
-                                 help="Disarankan: menyesuaikan stop loss dengan volatilitas historis.")
-        if use_atr_sl and atr_for_sl > 0:
-            stoploss_price = st.number_input("Stop Loss (Rp)", min_value=0.0,
-                                             value=float(atr_sl_default), key="sl_atr_input")
-            st.caption(f"ATR(14) = {atr_for_sl:.2f} → SL = {last_close:.2f} − {ATR_STOP_MULT:.0f}×{atr_for_sl:.2f} = {atr_sl_default:.2f}")
+        use_atr_sl = st.checkbox(
+            f"Gunakan ATR-based SL (Entry − {ATR_STOP_MULT:.0f}×ATR, dibatasi aman)",
+            value=(atr_display > 0),
+            help="Menyesuaikan stop loss dengan volatilitas namun dibatasi agar tidak di bawah Rp50 atau >15%."
+        )
+        if use_atr_sl and atr_display > 0:
+            stoploss_price = st.number_input(
+                "Stop Loss (Rp)", min_value=0.0,
+                value=float(atr_sl_default), key="sl_atr_input"
+            )
+            st.caption(f"ATR(14) = {atr_display:.2f} | {atr_sl_method} → SL default = {format_price(atr_sl_default, ticker)}")
         else:
-            stoploss_price = st.number_input("Stop Loss (Rp)", min_value=0.0,
-                                             value=float(last_close * 0.97) if last_close else 0.0,
-                                             key="sl_manual_input")
+            stoploss_price = st.number_input(
+                "Stop Loss (Rp)", min_value=0.0,
+                value=float(manual_sl_default),
+                key="sl_manual_input"
+            )
     if risk_percent > MAX_RISK_PCT_WARNING:
         st.warning(f"⚠️ **Risiko per trade ({risk_percent}%) melebihi batas toleransi umum ({MAX_RISK_PCT_WARNING:.0f}%).**")
     if capital > 0 and risk_percent > 0 and stoploss_price > 0 and last_close > 0:
@@ -2359,7 +2730,7 @@ with tab4:
             suggested_lots = suggested_shares // 100
             if is_idx_stock(ticker):
                 suggested_shares_lot = suggested_lots * 100
-                position_value = suggested_shares_lot * last_close * (1.0 + 0.0015)
+                position_value = suggested_shares_lot * last_close * (1.0 + BUY_FEE_IDX)
                 st.write(f"**Jumlah saham yang direkomendasikan:** **{suggested_lots:,} Lot** ({suggested_shares_lot:,} lembar)")
                 st.write(f"**Risiko per transaksi:** Rp {risk_amount_calc:,.2f} ({risk_percent}% dari modal)")
                 st.write(f"Estimasi nilai posisi (+fee beli 0.15%): Rp {position_value:,.2f} ({position_value/capital*100:.1f}% dari modal)")
@@ -2383,11 +2754,11 @@ with tab4:
         st.warning("Library 'scipy' tidak tersedia. Install scipy untuk mengaktifkan optimizer.")
     else:
         optimizer_mode = st.radio("Pilih aset untuk optimasi:",
-                                   ("Gunakan saham dari portfolio", "Pilih saham sendiri"),
-                                   horizontal=True)
+                                  ("Gunakan saham dari portfolio", "Pilih saham sendiri"),
+                                  horizontal=True)
         if optimizer_mode == "Gunakan saham dari portfolio":
             if st.session_state.portfolio:
-                tickers_opt = list(set([p['ticker'] for p in st.session_state.portfolio]))
+                tickers_opt = sorted({p['ticker'] for p in st.session_state.portfolio if p.get('ticker')})
                 st.info(f"Optimasi untuk {len(tickers_opt)} saham: {', '.join(tickers_opt)}")
             else:
                 st.warning("Portfolio kosong.")
@@ -2397,7 +2768,7 @@ with tab4:
             tickers_input = st.text_input("Masukkan ticker (pisahkan koma)",
                                           value=",".join(default_tickers),
                                           help="Contoh: BBCA.JK,BBRI.JK,TLKM.JK")
-            tickers_opt = [fix_ticker(t.strip()) for t in tickers_input.split(",") if t.strip()]
+            tickers_opt = sorted({fix_ticker(t.strip()) for t in tickers_input.split(",") if fix_ticker(t.strip())})
         if tickers_opt and len(tickers_opt) >= 2:
             co1, co2, co3 = st.columns(3)
             with co1:
@@ -2409,7 +2780,7 @@ with tab4:
             with st.spinner("Menghitung optimasi portofolio..."):
                 returns_opt = get_portfolio_returns(tuple(tickers_opt), period=period_opt)
                 if returns_opt.empty or len(returns_opt.columns) < 2:
-                    st.error("Data tidak cukup untuk optimasi.")
+                    st.error("Data tidak cukup untuk optimasi (minimal 2 saham dengan histori cukup).")
                 else:
                     if len(returns_opt) < 60:
                         st.warning(
@@ -2439,7 +2810,7 @@ with tab4:
                         st.warning(f"⚠️ Ticker dilewati karena data tidak tersedia: {', '.join(dropped)}")
                     st.caption(f"Optimasi Mean-Variance — {len(returns_opt)} hari efektif, risk-free rate = {rf_pct:.1f}%, maks. bobot = {max_w_pct}%.")
         else:
-            st.info("Pilih minimal 2 saham untuk optimasi.")
+            st.info("Pilih minimal 2 saham unik untuk optimasi.")
 
 # ========== TAB 5: BACKTEST ==========
 with tab5:
@@ -2469,16 +2840,18 @@ with tab5:
         use_next_open = st.checkbox("Eksekusi di Open bar berikutnya (hindari look-ahead)", value=True,
                                     help="Lebih realistis: sinyal penutupan hari i dieksekusi pada harga Open hari i+1.")
     use_adj_bt = st.checkbox(
-        "Gunakan data Backtest adjusted dividen/split (auto_adjust=True, 5 thn)",
+        "Gunakan data Backtest adjusted dividen/split (auto_adjust=True, 5–10 thn)",
         value=(not IS_CLOUD),
         key="bt_use_auto_adjust",
         help="Menghindari distorsi stock split/dividen pada backtest jangka panjang."
     )
-    b_comm = 0.0015 if commission else 0.0
-    s_comm = 0.0025 if commission else 0.0
+    b_comm = BUY_FEE_IDX if commission else 0.0
+    s_comm = SELL_FEE_IDX if commission else 0.0
     with st.spinner("Menjalankan backtest..."):
         if use_adj_bt:
             bt_data = load_backtest_data(ticker, timeframe)
+            if bt_data.empty:
+                st.caption("ℹ️ Data adjusted 5 tahun tidak tersedia untuk ticker ini — memakai data grafik aktif.")
             bt_input = bt_data if not bt_data.empty else data
         else:
             bt_input = data
@@ -2518,11 +2891,20 @@ with tab5:
 # ========== TAB 6: INFO ==========
 with tab6:
     st.header("📖 Informasi Emiten & Detail Fundamental")
-    st.caption("Data dari Yahoo Finance — bisa saja tidak lengkap untuk emiten Indonesia.")
+    st.caption("Data dari Yahoo Finance — otomatis disesuaikan kurs apabila mata uang laporan keuangan berbeda dengan harga saham.")
     fund_detail = get_fundamental_details(ticker)
     if not fund_detail:
         st.info("Data fundamental tidak tersedia untuk ticker ini (indeks atau data Yahoo kosong).")
     else:
+        if fund_detail.get('fx_adjusted'):
+            fx_r = fund_detail.get('fx_rate')
+            fx_str = f" (~{fx_r:,.0f})" if fx_r else ""
+            st.info(
+                f"💱 Emiten ini melaporkan keuangan dalam **{fund_detail.get('financial_currency')}** "
+                f"sementara harga saham diperdagangkan dalam **{fund_detail.get('trade_currency')}**. "
+                f"Rasio PER/PBV telah disesuaikan menggunakan kurs{fx_str} agar tidak terdistorsi."
+            )
+
         def _fmt(val, suffix="", is_pct=False, decimals=2):
             if val is None or pd.isna(val):
                 return "N/A"
@@ -2530,6 +2912,7 @@ with tab6:
                 return f"{val:.{decimals}f}{suffix}" if not is_pct else f"{val*100:.{decimals}f}%"
             except Exception:
                 return "N/A"
+
         col1, col2, col3, col4 = st.columns(4)
         col1.metric("Sector", fund_detail.get('sector') or "N/A")
         col2.metric("PER", _fmt(fund_detail.get('pe'), "x"))
@@ -2539,7 +2922,7 @@ with tab6:
         col5.metric("ROE", _fmt(fund_detail.get('roe'), is_pct=True))
         col6.metric("ROA", _fmt(fund_detail.get('roa'), is_pct=True))
         col7.metric("Profit Margin", _fmt(fund_detail.get('profit_margin'), is_pct=True))
-        col8.metric("Debt/Equity", _fmt(fund_detail.get('debt_to_equity')))
+        col8.metric("Debt/Equity", _fmt(fund_detail.get('debt_to_equity'), "%"))
         col9, col10, col11, col12 = st.columns(4)
         col9.metric("Revenue Growth", _fmt(fund_detail.get('revenue_growth'), is_pct=True))
         col10.metric("Earnings Growth", _fmt(fund_detail.get('earnings_growth'), is_pct=True))
@@ -2680,12 +3063,12 @@ with tab9:
         leading_tickers = SECTOR_TICKERS.get(best_sector_det, [])
         if leading_tickers:
             st.write(f"Sektor **{best_sector_det}** berisi: {', '.join(leading_tickers)}")
-            st.caption(f"Klik ticker di sidebar untuk menganalisis lebih dalam.")
+            st.caption("Klik ticker di sidebar untuk menganalisis lebih dalam.")
         st.subheader("🧭 Interpretasi")
         st.markdown("""
         - **Return positif sektor** mengindikasikan aliran dana masuk → potensi tren lanjut.
         - Sektor yang Anda analisis saat ini bisa dibandingkan dengan sektor leading di atas.
-        - Jika saham Anda **bukan di sektor leading**, skor akhir mendapat sedikit penalti (bobot 10%).
+        - Posisi sektor leading turut memberi bobot 10% pada **Weighted Decision Engine** (skor sekunder di Tab AI Signal), sementara **Skor Akhir AI** utama berfokus pada teknikal, ML, Smart Money, Makro, dan Fundamental emiten.
         """)
     else:
         st.warning("Data sektor tidak tersedia saat ini.")
